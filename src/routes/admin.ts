@@ -147,7 +147,8 @@ adminRouter.get(
               u.creatorProfile.referenceNumber,
               search,
             );
-          return emailMatch || phoneMatch || brandMatch || creatorMatch || brandRef || creatorRef;
+          const gpayMatch = u.creatorProfile?.gpayUpi?.toLowerCase().includes(search);
+          return emailMatch || phoneMatch || brandMatch || creatorMatch || brandRef || creatorRef || gpayMatch;
         })
       : users;
 
@@ -209,6 +210,7 @@ adminRouter.get(
               socialLinks: u.creatorProfile.socialLinks,
               followerCounts: u.creatorProfile.followerCounts,
               followerRanges: u.creatorProfile.followerRanges,
+              gpayUpi: u.creatorProfile.gpayUpi,
               onboardingComplete: u.creatorProfile.onboardingComplete,
               isVerified: Boolean(u.creatorProfile.isVerified),
             }
