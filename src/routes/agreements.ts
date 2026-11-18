@@ -4,11 +4,10 @@ import { z } from "zod";
 import { requireRole, requireUser } from "../auth.js";
 import { prisma } from "../db.js";
 import { assertAgreementTransition, assertCollaborationTransition } from "../domain.js";
-import { renderAgreementPdf, safeUploadPath, writeUpload } from "../files.js";
+import { readUpload, renderAgreementPdf, writeUpload } from "../files.js";
 import { asyncHandler, HttpError } from "../http.js";
 import { notifyBrand, notifyCreator } from "../notifications.js";
 import { expireDueCampaigns } from "../workflow.js";
-import fs from "node:fs";
 
 export const agreementRouter = Router();
 agreementRouter.use(requireUser);
@@ -175,10 +174,13 @@ agreementRouter.get(
     const agreement = await loadAgreementForUser(String(req.params.id), req.user);
     const key = agreement.signedPdfKey ?? agreement.pdfKey;
     if (!key) throw new HttpError(404, "Agreement PDF is not ready");
-    const file = safeUploadPath(key);
+    const file = await readUpload(key);
+    if (!file) throw new HttpError(404, "Agreement PDF is not found");
     res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Length", file.data.length);
     res.setHeader("Content-Disposition", `attachment; filename="chooseyourcreator-agreement.pdf"`);
-    fs.createReadStream(file).pipe(res);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.end(file.data);
   }),
 );
 

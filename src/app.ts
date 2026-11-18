@@ -69,6 +69,18 @@ export function createApp() {
         message: { error: "Too many contact requests. Please try again later." },
       }),
     );
+    const uploadLimiter = rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: 60,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: "Too many upload requests. Please try again later." },
+    });
+    app.use("/api/brand/logo", uploadLimiter);
+    app.use("/api/brand/banner", uploadLimiter);
+    app.use("/api/creator/avatar", uploadLimiter);
+    app.use("/api/creator/banner", uploadLimiter);
+    app.use("/api/submissions", uploadLimiter);
   }
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });

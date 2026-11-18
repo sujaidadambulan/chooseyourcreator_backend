@@ -4,7 +4,7 @@ import { z } from "zod";
 import { requireRole, requireUser } from "../auth.js";
 import { prisma } from "../db.js";
 import { assertCollaborationTransition } from "../domain.js";
-import { writeUpload } from "../files.js";
+import { detectFileSignature, writeUpload } from "../files.js";
 import { asyncHandler, HttpError } from "../http.js";
 import { notifyBrand, notifyCreator } from "../notifications.js";
 
@@ -62,11 +62,14 @@ submissionRouter.post(
     }
     let contentKey: string | undefined;
     if (req.file) {
-      const allowed = ["video/mp4", "video/quicktime", "image/jpeg", "image/png", "image/webp", "application/pdf"];
-      if (!allowed.includes(req.file.mimetype)) throw new HttpError(400, "Unsupported file type");
-      const ext = req.file.originalname.split(".").pop() || "bin";
-      contentKey = `submissions/${collaboration.id}/${Date.now()}.${ext}`;
-      await writeUpload(contentKey, req.file.buffer);
+      const allowed = ["video/mp4", "video/quicktime", "video/webm", "image/jpeg", "image/png", "image/webp", "application/pdf"];
+      const detected = detectFileSignature(req.file.buffer);
+      if (!detected || !allowed.includes(detected.mime)) {
+        throw new HttpError(400, "Unsupported or corrupt file type");
+      }
+      const ext = detected.ext;
+      contentKey = `submissions/${collaboration.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      await writeUpload(contentKey, req.file.buffer, detected.mime);
     }
     if (collaboration.status === "ACTIVE") {
       assertCollaborationTransition("ACTIVE", "CONTENT_SUBMITTED");

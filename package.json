@@ -18,10 +18,12 @@
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
     "provision-admin": "tsx scripts/provision-admin.ts",
+    "storage:migrate": "tsx scripts/migrate-to-supabase-storage.ts",
     "postinstall": "prisma generate"
   },
   "dependencies": {
     "@prisma/client": "^6.16.2",
+    "@supabase/supabase-js": "^2.119.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/cookie-parser": "^1.4.9",
     "@types/cors": "^2.8.19",

@@ -3,7 +3,7 @@ import multer from "multer";
 import { z } from "zod";
 import { requireUser } from "../auth.js";
 import { prisma } from "../db.js";
-import { deleteUpload, writeUpload } from "../files.js";
+import { deleteUpload, detectFileSignature, writeUpload } from "../files.js";
 import { asyncHandler, HttpError } from "../http.js";
 import { createNotification } from "../notifications.js";
 
@@ -304,12 +304,16 @@ messageRouter.post(
       if (!MESSAGE_MEDIA_TYPES.has(req.file.mimetype)) {
         throw new HttpError(400, "Only photos (JPEG, PNG, WebP, GIF) or videos (MP4, MOV, WebM) are allowed");
       }
-      const ext = req.file.originalname.split(".").pop() || "bin";
-      mediaKey = `messages/${conversation.id}/${Date.now()}.${ext}`;
-      mediaMimeType = req.file.mimetype;
-      await writeUpload(mediaKey, req.file.buffer);
+      const detected = detectFileSignature(req.file.buffer);
+      if (!detected || !MESSAGE_MEDIA_TYPES.has(detected.mime)) {
+        throw new HttpError(400, "File content is unrecognized, corrupt or not allowed");
+      }
+      const ext = detected.ext;
+      mediaKey = `messages/${conversation.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      mediaMimeType = detected.mime;
+      await writeUpload(mediaKey, req.file.buffer, mediaMimeType);
       const caption = typeof req.body.content === "string" ? req.body.content.trim().slice(0, 2000) : "";
-      content = caption || (req.file.mimetype.startsWith("video/") ? "Shared a video" : "Shared a photo");
+      content = caption || (detected.mime.startsWith("video/") ? "Shared a video" : "Shared a photo");
     } else {
       const body = z.object({ content: z.string().trim().min(1).max(2000) }).parse(req.body);
       content = body.content;

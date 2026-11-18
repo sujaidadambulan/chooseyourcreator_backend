@@ -86,6 +86,17 @@ export function assertSafeProductionConfig(): void {
     throw new Error("API_ORIGIN is required in production (e.g. https://api.chooseyourcreator.in)");
   }
 
+  const supabaseUrl = process.env.SUPABASE_URL?.trim() ?? "";
+  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "";
+  if (!supabaseUrl || !supabaseKey) {
+    throw new Error(
+      "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required in production for Supabase Storage uploads",
+    );
+  }
+  if (!supabaseUrl.startsWith("https://")) {
+    throw new Error("SUPABASE_URL must be a valid HTTPS URL (e.g. https://<project>.supabase.co)");
+  }
+
   if (process.env.RESEND_API_KEY?.trim()) {
     console.log("Email: using Resend API (HTTPS) — works on Render free tier.");
   } else if (!process.env.SMTP_USER?.trim() || !process.env.SMTP_PASS?.trim()) {
@@ -123,6 +134,9 @@ export const config = {
   msg91TemplateId: process.env.MSG91_TEMPLATE_ID ?? "",
   jwtSecret: process.env.JWT_SECRET ?? DEV_JWT_FALLBACK,
   isProduction: process.env.NODE_ENV === "production",
+  supabaseUrl: process.env.SUPABASE_URL?.trim() ?? "",
+  supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "",
+  supabaseStorageBucket: process.env.SUPABASE_STORAGE_BUCKET?.trim() || "uploads",
   uploadsDir: path.join(apiRoot, "uploads"),
   pgPort: 5433,
   pgUser: "postgres",

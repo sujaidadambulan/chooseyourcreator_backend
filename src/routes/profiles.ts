@@ -12,7 +12,7 @@ import { z } from "zod";
 import { randomToken, requireRole, requireUser } from "../auth.js";
 import { config } from "../config.js";
 import { prisma } from "../db.js";
-import { writeUpload } from "../files.js";
+import { detectFileSignature, writeUpload } from "../files.js";
 import { asyncHandler, HttpError } from "../http.js";
 import {
   authorizationUrl,
@@ -180,14 +180,15 @@ brandRouter.post(
   upload.single("file"),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new HttpError(400, "Choose an image");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) {
-      throw new HttpError(400, "Use a JPG, PNG, or WebP image");
+    const detected = detectFileSignature(req.file.buffer);
+    if (!detected || !["image/jpeg", "image/png", "image/webp"].includes(detected.mime)) {
+      throw new HttpError(400, "Use a valid JPG, PNG, or WebP image");
     }
     const profile = req.user?.brandProfile;
     if (!profile) throw new HttpError(400, "Complete your profile first");
-    const ext = req.file.mimetype === "image/png" ? "png" : req.file.mimetype === "image/webp" ? "webp" : "jpg";
+    const ext = detected.ext;
     const key = `profiles/${req.user!.id}/logo.${ext}`;
-    await writeUpload(key, req.file.buffer);
+    await writeUpload(key, req.file.buffer, detected.mime);
     const updated = await prisma.brandProfile.update({
       where: { id: profile.id },
       data: { companyLogo: key },
@@ -201,14 +202,15 @@ brandRouter.post(
   upload.single("file"),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new HttpError(400, "Choose an image");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) {
-      throw new HttpError(400, "Use a JPG, PNG, or WebP image");
+    const detected = detectFileSignature(req.file.buffer);
+    if (!detected || !["image/jpeg", "image/png", "image/webp"].includes(detected.mime)) {
+      throw new HttpError(400, "Use a valid JPG, PNG, or WebP image");
     }
     const profile = req.user?.brandProfile;
     if (!profile) throw new HttpError(400, "Complete your profile first");
-    const ext = req.file.mimetype === "image/png" ? "png" : req.file.mimetype === "image/webp" ? "webp" : "jpg";
+    const ext = detected.ext;
     const key = `profiles/${req.user!.id}/banner.${ext}`;
-    await writeUpload(key, req.file.buffer);
+    await writeUpload(key, req.file.buffer, detected.mime);
     const updated = await prisma.brandProfile.update({
       where: { id: profile.id },
       data: { bannerImage: key },
@@ -410,13 +412,14 @@ creatorRouter.post(
   upload.single("file"),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new HttpError(400, "Choose an image");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) {
-      throw new HttpError(400, "Use a JPG, PNG, or WebP image");
+    const detected = detectFileSignature(req.file.buffer);
+    if (!detected || !["image/jpeg", "image/png", "image/webp"].includes(detected.mime)) {
+      throw new HttpError(400, "Use a valid JPG, PNG, or WebP image");
     }
     if (!req.user?.creatorProfile) throw new HttpError(400, "Complete your profile first");
-    const ext = req.file.mimetype === "image/png" ? "png" : req.file.mimetype === "image/webp" ? "webp" : "jpg";
+    const ext = detected.ext;
     const key = `profiles/${req.user.id}/avatar.${ext}`;
-    await writeUpload(key, req.file.buffer);
+    await writeUpload(key, req.file.buffer, detected.mime);
     const profile = await prisma.creatorProfile.update({
       where: { id: req.user.creatorProfile.id },
       data: { profileImage: key },
@@ -430,13 +433,14 @@ creatorRouter.post(
   upload.single("file"),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new HttpError(400, "Choose an image");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) {
-      throw new HttpError(400, "Use a JPG, PNG, or WebP image");
+    const detected = detectFileSignature(req.file.buffer);
+    if (!detected || !["image/jpeg", "image/png", "image/webp"].includes(detected.mime)) {
+      throw new HttpError(400, "Use a valid JPG, PNG, or WebP image");
     }
     if (!req.user?.creatorProfile) throw new HttpError(400, "Complete your profile first");
-    const ext = req.file.mimetype === "image/png" ? "png" : req.file.mimetype === "image/webp" ? "webp" : "jpg";
+    const ext = detected.ext;
     const key = `profiles/${req.user.id}/banner.${ext}`;
-    await writeUpload(key, req.file.buffer);
+    await writeUpload(key, req.file.buffer, detected.mime);
     const profile = await prisma.creatorProfile.update({
       where: { id: req.user.creatorProfile.id },
       data: { bannerImage: key },

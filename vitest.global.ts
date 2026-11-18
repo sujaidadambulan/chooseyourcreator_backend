@@ -6,9 +6,10 @@ const testDatabaseUrl =
 
 export default async function setup() {
   process.env.DATABASE_URL = testDatabaseUrl;
+  process.env.DIRECT_DATABASE_URL = testDatabaseUrl;
   process.env.PORT = "4001";
   process.env.PAYMENTS_LIVE = "false";
   process.env.NODE_ENV = "test";
   await ensurePostgres();
-  pushSchema(testDatabaseUrl, true);
+  await pushSchema(testDatabaseUrl, true);
 }

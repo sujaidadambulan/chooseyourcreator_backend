@@ -1,0 +1,259 @@
+import request from "supertest";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { createApp } from "./app.js";
+import { prisma } from "./db.js";
+import {
+  detectFileSignature,
+  readUpload,
+  sanitizeKey,
+  writeUpload,
+} from "./files.js";
+
+const app = createApp();
+
+let phoneSeq = 9888800000;
+
+beforeEach(async () => {
+  await prisma.message.deleteMany();
+  await prisma.conversation.deleteMany();
+  await prisma.submission.deleteMany();
+  await prisma.agreement.deleteMany();
+  await prisma.collaboration.deleteMany();
+  await prisma.application.deleteMany();
+  await prisma.campaign.deleteMany();
+  await prisma.creatorProfile.deleteMany();
+  await prisma.brandProfile.deleteMany();
+  await prisma.user.deleteMany();
+});
+
+afterAll(async () => {
+  await prisma.$disconnect();
+});
+
+// Helper buffers with authentic magic bytes
+const validPngBuffer = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+]);
+
+const validJpegBuffer = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+]);
+
+const validPdfBuffer = Buffer.from("%PDF-1.4\n%âãÏÓ\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF");
+
+const spoofedExecutableBuffer = Buffer.from("MZ\x90\x00\x03\x00\x00\x00This is an executable not an image");
+const spoofedHtmlBuffer = Buffer.from("<script>alert('xss')</script>");
+
+const brandProfile = {
+  companyName: "Northstar",
+  websiteUrl: "https://northstar.example",
+  niche: "Fitness",
+  employeeSize: "11-50",
+  role: "Marketing",
+  businessDescription: "Training gear for home workouts.",
+  socialLinks: { instagram: "https://instagram.com/northstar" },
+};
+
+const creatorProfile = {
+  gpayUpi: "+919876543210",
+  name: "Aanya Shah",
+  bio: "Strength training and product films.",
+  city: "Mumbai",
+  niche: "Fitness",
+  socialPlatforms: ["Instagram"],
+  socialLinks: { instagram: "https://instagram.com/aanya" },
+  followerCounts: { Instagram: 10000 },
+  engagementRate: 4.2,
+  pricing: 15000,
+};
+
+function futureCampaign() {
+  return {
+    title: "Public campaign",
+    productName: "Band Set",
+    productDetails: "Resistance bands",
+    description: "Show a workout with the bands.",
+    campaignType: "PUBLIC" as const,
+    niche: "Fitness",
+    platform: "Instagram",
+    estimatedPrice: 25000,
+    creatorSlots: 1,
+    startDate: "2099-01-01",
+    endDate: "2099-01-02",
+    deliverables: "1 reel",
+    requirements: "Include the product.",
+    publish: true,
+  };
+}
+
+async function registerTestUser(email: string, role: "BRAND" | "CREATOR") {
+  phoneSeq += 1;
+  const agent = request.agent(app);
+  const response = await agent.post("/api/auth/register").send({
+    email,
+    phone: String(phoneSeq),
+    password: "Password123!",
+    role,
+  });
+  expect(response.status).toBe(201);
+  return { agent, user: response.body.user };
+}
+
+describe("Supabase Storage & Security Layer", () => {
+  describe("Magic byte signature detection", () => {
+    it("detects valid PNG signature", () => {
+      const detected = detectFileSignature(validPngBuffer);
+      expect(detected).toEqual({ mime: "image/png", ext: "png" });
+    });
+
+    it("detects valid JPEG signature", () => {
+      const detected = detectFileSignature(validJpegBuffer);
+      expect(detected).toEqual({ mime: "image/jpeg", ext: "jpg" });
+    });
+
+    it("detects valid PDF signature", () => {
+      const detected = detectFileSignature(validPdfBuffer);
+      expect(detected).toEqual({ mime: "application/pdf", ext: "pdf" });
+    });
+
+    it("rejects spoofed HTML or script files", () => {
+      const detected = detectFileSignature(spoofedHtmlBuffer);
+      expect(detected).toBeNull();
+    });
+
+    it("rejects executable binaries", () => {
+      const detected = detectFileSignature(spoofedExecutableBuffer);
+      expect(detected).toBeNull();
+    });
+
+    it("rejects empty or corrupt buffers", () => {
+      expect(detectFileSignature(Buffer.alloc(0))).toBeNull();
+      expect(detectFileSignature(Buffer.from([0x00, 0x01]))).toBeNull();
+    });
+  });
+
+  describe("Key sanitization and path traversal prevention", () => {
+    it("allows valid relative POSIX keys", () => {
+      expect(sanitizeKey("profiles/user123/avatar.png")).toBe("profiles/user123/avatar.png");
+      expect(sanitizeKey("agreements/cmw123/agreement.pdf")).toBe("agreements/cmw123/agreement.pdf");
+      expect(sanitizeKey("submissions/collab-456/1700000000-abc.mp4")).toBe("submissions/collab-456/1700000000-abc.mp4");
+    });
+
+    it("rejects path traversal attempts", () => {
+      expect(() => sanitizeKey("../../etc/passwd")).toThrow("Invalid file path");
+      expect(() => sanitizeKey("profiles/../../secret.txt")).toThrow("Invalid file path");
+      expect(() => sanitizeKey("../uploads/test.png")).toThrow("Invalid file path");
+    });
+
+    it("rejects null bytes and illegal characters", () => {
+      expect(() => sanitizeKey("profiles/user\0/avatar.png")).toThrow("Invalid file path");
+      expect(() => sanitizeKey("profiles/user;rm -rf/avatar.png")).toThrow("Invalid characters in file path");
+    });
+  });
+
+  describe("Local / Storage Fallback read and write operations", () => {
+    it("writes and reads an upload safely preserving buffer integrity", async () => {
+      const key = `profiles/test-user-${Date.now()}/avatar.png`;
+      const savedKey = await writeUpload(key, validPngBuffer, "image/png");
+      expect(savedKey).toBe(key);
+
+      const file = await readUpload(key);
+      expect(file).not.toBeNull();
+      expect(file!.data).toEqual(validPngBuffer);
+      expect(file!.contentType).toBe("image/png");
+    });
+  });
+
+  describe("File upload endpoints & magic byte enforcement", () => {
+    it("rejects avatar upload when file is spoofed (HTML disguised as PNG)", async () => {
+      const { agent } = await registerTestUser("creator-spoof@example.com", "CREATOR");
+      await agent.put("/api/creator/profile").send(creatorProfile);
+
+      const res = await agent
+        .post("/api/creator/avatar")
+        .attach("file", spoofedHtmlBuffer, { filename: "avatar.png", contentType: "image/png" });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/valid JPG, PNG, or WebP/i);
+    });
+
+    it("accepts authentic PNG avatar upload and persists key", async () => {
+      const { agent } = await registerTestUser("creator-valid@example.com", "CREATOR");
+      await agent.put("/api/creator/profile").send(creatorProfile);
+
+      const res = await agent
+        .post("/api/creator/avatar")
+        .attach("file", validPngBuffer, { filename: "avatar.png", contentType: "image/png" });
+
+      expect(res.status).toBe(200);
+      expect(res.body.profile.profileImage).toMatch(/^profiles\/[a-zA-Z0-9_\-]+\/avatar\.png$/);
+
+      // Verify it can be retrieved via GET /api/files/*
+      const fileRes = await agent.get(`/api/files/${res.body.profile.profileImage}`);
+      expect(fileRes.status).toBe(200);
+      expect(fileRes.headers["content-type"]).toBe("image/png");
+      expect(fileRes.headers["x-content-type-options"]).toBe("nosniff");
+    });
+  });
+
+  describe("Privacy & Cross-Tenant Access Controls", () => {
+    it("prevents an unauthorized creator from accessing another creator's agreement PDF", async () => {
+      // 1. Create Brand
+      const { agent: brandAgent } = await registerTestUser("brand-agreement@example.com", "BRAND");
+      await brandAgent.put("/api/brand/profile").send(brandProfile);
+
+      // 2. Create Creator A
+      const { agent: creatorA } = await registerTestUser("creator-a@example.com", "CREATOR");
+      await creatorA.put("/api/creator/profile").send(creatorProfile);
+
+      // 3. Create Creator B (Attacker / Unauthorized user)
+      const { agent: creatorB } = await registerTestUser("creator-b@example.com", "CREATOR");
+      await creatorB.put("/api/creator/profile").send(creatorProfile);
+
+      // 4. Brand creates a campaign and accepts Creator A
+      const campaignRes = await brandAgent.post("/api/campaigns").send(futureCampaign());
+      expect(campaignRes.status).toBe(201);
+      const campaignId = campaignRes.body.campaign.id;
+
+      const appRes = await creatorA.post(`/api/campaigns/${campaignId}/apply`).send({ message: "Apply" });
+      await brandAgent.put(`/api/applications/${appRes.body.application.id}`).send({ status: "ACCEPTED" });
+
+      const creatorARow = await prisma.creatorProfile.findFirst({
+        where: { user: { email: "creator-a@example.com" } },
+      });
+
+      const agreementRes = await brandAgent.post("/api/agreements").send({
+        campaignId,
+        creatorId: creatorARow!.id,
+        initialPayment: 10000,
+        deliverables: "1 reel",
+        contentRequirements: "Requirements",
+      });
+
+      const agreementId = agreementRes.body.agreement.id;
+      const pdfKey = agreementRes.body.agreement.pdfKey;
+      expect(pdfKey).toBeDefined();
+
+      // Creator A can read the PDF
+      const allowedPdfRes = await creatorA.get(`/api/files/${pdfKey}`);
+      expect(allowedPdfRes.status).toBe(200);
+      expect(allowedPdfRes.headers["content-type"]).toBe("application/pdf");
+
+      // Creator B (unauthorized) MUST be blocked
+      const blockedPdfRes = await creatorB.get(`/api/files/${pdfKey}`);
+      expect(blockedPdfRes.status).toBe(404);
+
+      // Creator B trying /api/agreements/:id/pdf MUST also be blocked
+      const blockedDirectRes = await creatorB.get(`/api/agreements/${agreementId}/pdf`);
+      expect(blockedDirectRes.status).toBe(404);
+    });
+
+    it("rejects path traversal attempts on GET /api/files/*", async () => {
+      const { agent } = await registerTestUser("user-traversal@example.com", "CREATOR");
+      const res = await agent.get("/api/files/..%2f..%2fpackage.json");
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Invalid file path/i);
+    });
+  });
+});

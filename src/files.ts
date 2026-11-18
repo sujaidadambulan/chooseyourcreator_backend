@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import PDFDocument from "pdfkit";
 import { config } from "./config.js";
 
@@ -277,26 +278,255 @@ export function renderAgreementPdf(data: AgreementPdfData): Promise<Buffer> {
   });
 }
 
-export async function writeUpload(key: string, body: Buffer) {
-  const full = safeUploadPath(key);
-  fs.mkdirSync(path.dirname(full), { recursive: true });
-  await fs.promises.writeFile(full, body);
-  return key;
+let cachedStorageClient: SupabaseClient | null = null;
+
+export function getSupabaseStorageClient(): SupabaseClient | null {
+  if (cachedStorageClient) return cachedStorageClient;
+  if (!config.supabaseUrl || !config.supabaseServiceRoleKey) return null;
+  cachedStorageClient = createClient(config.supabaseUrl, config.supabaseServiceRoleKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+  return cachedStorageClient;
 }
 
-export async function deleteUpload(key: string) {
-  const full = safeUploadPath(key);
-  if (fs.existsSync(full)) {
-    await fs.promises.unlink(full);
+export const MIME_TYPES_BY_EXT: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+};
+
+/** Detect file MIME type and safe canonical extension from buffer magic bytes. */
+export function detectFileSignature(buffer: Buffer): { mime: string; ext: string } | null {
+  if (!buffer || buffer.length < 4) return null;
+
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mime: "image/jpeg", ext: "jpg" };
   }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { mime: "image/png", ext: "png" };
+  }
+
+  // GIF: GIF87a or GIF89a
+  if (
+    buffer.length >= 6 &&
+    buffer[0] === 0x47 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x38 &&
+    (buffer[4] === 0x37 || buffer[4] === 0x39) &&
+    buffer[5] === 0x61
+  ) {
+    return { mime: "image/gif", ext: "gif" };
+  }
+
+  // WebP: RIFF .... WEBP
+  if (
+    buffer.length >= 12 &&
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
+  ) {
+    return { mime: "image/webp", ext: "webp" };
+  }
+
+  // PDF: %PDF (0x25 0x50 0x44 0x46)
+  if (
+    buffer.length >= 4 &&
+    buffer[0] === 0x25 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x44 &&
+    buffer[3] === 0x46
+  ) {
+    return { mime: "application/pdf", ext: "pdf" };
+  }
+
+  // WebM / EBML: 1A 45 DF A3
+  if (
+    buffer[0] === 0x1a &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0xdf &&
+    buffer[3] === 0xa3
+  ) {
+    return { mime: "video/webm", ext: "webm" };
+  }
+
+  // MP4 / QuickTime (MOV) / ISO Base Media: ftyp box at offset 4
+  if (
+    buffer.length >= 12 &&
+    buffer[4] === 0x66 &&
+    buffer[5] === 0x74 &&
+    buffer[6] === 0x79 &&
+    buffer[7] === 0x70
+  ) {
+    const brand = buffer.toString("utf8", 8, 12).toLowerCase();
+    if (brand.startsWith("qt")) {
+      return { mime: "video/quicktime", ext: "mov" };
+    }
+    return { mime: "video/mp4", ext: "mp4" };
+  }
+
+  // QuickTime alternate containers: "moov" or "wide" or "skip" at offset 4
+  if (
+    buffer.length >= 8 &&
+    ((buffer[4] === 0x6d && buffer[5] === 0x6f && buffer[6] === 0x6f && buffer[7] === 0x76) ||
+      (buffer[4] === 0x77 && buffer[5] === 0x69 && buffer[6] === 0x64 && buffer[7] === 0x65))
+  ) {
+    return { mime: "video/quicktime", ext: "mov" };
+  }
+
+  return null;
+}
+
+/** Sanitize relative upload key and prevent path traversal. */
+export function sanitizeKey(key: string): string {
+  if (!key || typeof key !== "string") {
+    throw new Error("Invalid file path");
+  }
+  // Remove null bytes
+  if (key.includes("\0")) {
+    throw new Error("Invalid file path");
+  }
+  // Normalize POSIX path
+  const normalized = path.posix.normalize(key).replace(/^\/+/, "");
+  if (!normalized || normalized.startsWith("..") || normalized.includes("/../") || path.isAbsolute(normalized)) {
+    throw new Error("Invalid file path");
+  }
+  // Whitelist safe characters
+  if (!/^[a-zA-Z0-9_\-\./]+$/.test(normalized)) {
+    throw new Error("Invalid characters in file path");
+  }
+  return normalized;
 }
 
 export function safeUploadPath(key: string): string {
+  const clean = sanitizeKey(key);
   const root = path.resolve(config.uploadsDir);
-  const full = path.resolve(root, key);
+  const full = path.resolve(root, clean);
   const relative = path.relative(root, full);
   if (relative.startsWith("..") || path.isAbsolute(relative)) {
     throw new Error("Invalid file path");
   }
   return full;
+}
+
+export async function writeUpload(key: string, body: Buffer, contentType?: string): Promise<string> {
+  const cleanKey = sanitizeKey(key);
+  const client = getSupabaseStorageClient();
+  const ext = path.extname(cleanKey).toLowerCase();
+  const detected = detectFileSignature(body);
+  const mime = contentType || detected?.mime || MIME_TYPES_BY_EXT[ext] || "application/octet-stream";
+
+  if (client) {
+    const { error } = await client.storage.from(config.supabaseStorageBucket).upload(cleanKey, body, {
+      contentType: mime,
+      upsert: true,
+    });
+    if (error) {
+      throw new Error(`Failed to upload to Supabase Storage: ${error.message}`);
+    }
+    return cleanKey;
+  }
+
+  // Fallback to local filesystem if Supabase Storage is not configured (e.g. dev)
+  const full = safeUploadPath(cleanKey);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  await fs.promises.writeFile(full, body);
+  return cleanKey;
+}
+
+export async function deleteUpload(key: string): Promise<void> {
+  const cleanKey = sanitizeKey(key);
+  const client = getSupabaseStorageClient();
+  if (client) {
+    const { error } = await client.storage.from(config.supabaseStorageBucket).remove([cleanKey]);
+    if (error) {
+      console.warn(`Supabase storage delete error for ${cleanKey}:`, error.message);
+    }
+  }
+  // Also clean local copy if it exists
+  const full = path.resolve(config.uploadsDir, cleanKey);
+  if (fs.existsSync(full)) {
+    try {
+      await fs.promises.unlink(full);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function readUpload(
+  key: string,
+): Promise<{ data: Buffer; contentType: string } | null> {
+  let cleanKey: string;
+  try {
+    cleanKey = sanitizeKey(key);
+  } catch {
+    return null;
+  }
+
+  const ext = path.extname(cleanKey).toLowerCase();
+  const fallbackMime = MIME_TYPES_BY_EXT[ext] || "application/octet-stream";
+
+  const client = getSupabaseStorageClient();
+  if (client) {
+    try {
+      const { data, error } = await client.storage
+        .from(config.supabaseStorageBucket)
+        .download(cleanKey);
+      if (!error && data) {
+        const arrayBuf = await data.arrayBuffer();
+        const buffer = Buffer.from(arrayBuf);
+        return {
+          data: buffer,
+          contentType: data.type || fallbackMime,
+        };
+      }
+    } catch (err) {
+      console.warn(`Supabase storage download error for ${cleanKey}:`, err);
+    }
+  }
+
+  // Fallback: check local filesystem (for existing local uploads or during migration)
+  const full = path.resolve(config.uploadsDir, cleanKey);
+  if (fs.existsSync(full)) {
+    try {
+      const buffer = await fs.promises.readFile(full);
+      const detected = detectFileSignature(buffer);
+      return {
+        data: buffer,
+        contentType: detected?.mime || fallbackMime,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }

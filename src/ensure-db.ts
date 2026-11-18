@@ -303,7 +303,7 @@ export async function pushSchema(databaseUrl = config.databaseUrl, acceptDataLos
       execSync(`npx ${args.join(" ")}`, {
         cwd: apiRoot,
         stdio: "pipe",
-        env: { ...process.env, DATABASE_URL: databaseUrl },
+        env: { ...process.env, DATABASE_URL: databaseUrl, DIRECT_DATABASE_URL: databaseUrl },
         timeout: 120_000,
       });
       return;
