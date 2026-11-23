@@ -191,8 +191,8 @@ export function renderAgreementPdf(data: AgreementPdfData): Promise<Buffer> {
         const viewsStr = tier.views >= 1000000
           ? `${(tier.views / 1000000).toFixed(1)}M views`
           : tier.views >= 1000
-          ? `${(tier.views / 1000).toFixed(0)}K views`
-          : `${tier.views.toLocaleString("en-IN")} views`;
+            ? `${(tier.views / 1000).toFixed(0)}K views`
+            : `${tier.views.toLocaleString("en-IN")} views`;
         const amtStr = `Rs. ${tier.amount.toLocaleString("en-IN")}`;
 
         doc.fillColor(bodyColor).fontSize(8.5).font("Helvetica");
@@ -279,6 +279,10 @@ export function renderAgreementPdf(data: AgreementPdfData): Promise<Buffer> {
 }
 
 let cachedStorageClient: SupabaseClient | null = null;
+
+export function resetSupabaseStorageClient(): void {
+  cachedStorageClient = null;
+}
 
 export function getSupabaseStorageClient(): SupabaseClient | null {
   if (cachedStorageClient) return cachedStorageClient;
@@ -449,12 +453,25 @@ export async function writeUpload(key: string, body: Buffer, contentType?: strin
       upsert: true,
     });
     if (error) {
+      console.error(
+        `[Storage] Supabase Storage upload failed for key="${cleanKey}" in bucket="${config.supabaseStorageBucket}": ${error.message}`,
+        {
+          status: (error as any).status || (error as any).statusCode,
+          name: error.name,
+        },
+      );
       throw new Error(`Failed to upload to Supabase Storage: ${error.message}`);
     }
     return cleanKey;
   }
 
-  // Fallback to local filesystem if Supabase Storage is not configured (e.g. dev)
+  // Ensure production does not silently fall back to local disk
+  if (config.isProduction) {
+    console.error(`[Storage] Cannot upload "${cleanKey}": Supabase Storage client is not configured in production.`);
+    throw new Error("Supabase Storage is not configured in production");
+  }
+
+  // Fallback to local filesystem only in development / test environments
   const full = safeUploadPath(cleanKey);
   fs.mkdirSync(path.dirname(full), { recursive: true });
   await fs.promises.writeFile(full, body);
@@ -467,7 +484,7 @@ export async function deleteUpload(key: string): Promise<void> {
   if (client) {
     const { error } = await client.storage.from(config.supabaseStorageBucket).remove([cleanKey]);
     if (error) {
-      console.warn(`Supabase storage delete error for ${cleanKey}:`, error.message);
+      console.warn(`[Storage] Supabase storage delete error for "${cleanKey}":`, error.message);
     }
   }
   // Also clean local copy if it exists
@@ -500,7 +517,12 @@ export async function readUpload(
       const { data, error } = await client.storage
         .from(config.supabaseStorageBucket)
         .download(cleanKey);
-      if (!error && data) {
+      if (error) {
+        const isNotFound = (error as any).status === 404 || error.message?.toLowerCase().includes("not found");
+        if (!isNotFound) {
+          console.warn(`[Storage] Supabase storage download error for "${cleanKey}": ${error.message}`);
+        }
+      } else if (data) {
         const arrayBuf = await data.arrayBuffer();
         const buffer = Buffer.from(arrayBuf);
         return {
@@ -509,7 +531,7 @@ export async function readUpload(
         };
       }
     } catch (err) {
-      console.warn(`Supabase storage download error for ${cleanKey}:`, err);
+      console.warn(`[Storage] Supabase storage download exception for "${cleanKey}":`, err instanceof Error ? err.message : err);
     }
   }
 

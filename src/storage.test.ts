@@ -1,10 +1,12 @@
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
+import { config } from "./config.js";
 import { prisma } from "./db.js";
 import {
   detectFileSignature,
   readUpload,
+  resetSupabaseStorageClient,
   sanitizeKey,
   writeUpload,
 } from "./files.js";
@@ -101,6 +103,12 @@ async function registerTestUser(email: string, role: "BRAND" | "CREATOR") {
 }
 
 describe("Supabase Storage & Security Layer", () => {
+  describe("Express trust proxy configuration", () => {
+    it("has trust proxy configured to 1 for reverse proxy deployments", () => {
+      expect(app.get("trust proxy")).toBe(1);
+    });
+  });
+
   describe("Magic byte signature detection", () => {
     it("detects valid PNG signature", () => {
       const detected = detectFileSignature(validPngBuffer);
@@ -163,6 +171,27 @@ describe("Supabase Storage & Security Layer", () => {
       expect(file!.data).toEqual(validPngBuffer);
       expect(file!.contentType).toBe("image/png");
     });
+
+    it("throws error in production when Supabase Storage is not configured instead of silently writing to local disk", async () => {
+      const origIsProduction = config.isProduction;
+      const origUrl = config.supabaseUrl;
+      const origKey = config.supabaseServiceRoleKey;
+      try {
+        config.isProduction = true;
+        config.supabaseUrl = "";
+        config.supabaseServiceRoleKey = "";
+        resetSupabaseStorageClient();
+
+        await expect(
+          writeUpload(`profiles/prod-test-${Date.now()}/avatar.png`, validPngBuffer, "image/png"),
+        ).rejects.toThrow(/Supabase Storage is not configured in production/i);
+      } finally {
+        config.isProduction = origIsProduction;
+        config.supabaseUrl = origUrl;
+        config.supabaseServiceRoleKey = origKey;
+        resetSupabaseStorageClient();
+      }
+    });
   });
 
   describe("File upload endpoints & magic byte enforcement", () => {
@@ -194,6 +223,20 @@ describe("Supabase Storage & Security Layer", () => {
       expect(fileRes.status).toBe(200);
       expect(fileRes.headers["content-type"]).toBe("image/png");
       expect(fileRes.headers["x-content-type-options"]).toBe("nosniff");
+    });
+
+    it("handles Multer file limit errors gracefully with a 400 response", async () => {
+      const { agent } = await registerTestUser("creator-large@example.com", "CREATOR");
+      await agent.put("/api/creator/profile").send(creatorProfile);
+
+      // Oversized buffer > 5MB limit
+      const oversizedBuffer = Buffer.alloc(6 * 1024 * 1024);
+      const res = await agent
+        .post("/api/creator/avatar")
+        .attach("file", oversizedBuffer, { filename: "oversized.png", contentType: "image/png" });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/File too large/i);
     });
   });
 
