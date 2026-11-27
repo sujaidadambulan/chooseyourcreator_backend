@@ -17,9 +17,10 @@ export type AgreementPdfData = {
   platform: string;
   contentRequirements: string;
   initialPayment: string;
-  performanceTerms: string;
+  performanceTerms?: string;
   additionalConditions: string;
   performanceTiers?: Array<{ views: number; amount: number; label?: string }>;
+  brandSignatureName?: string | null;
   creatorSignatureName?: string | null;
   creatorSignedAt?: string | null;
   brandSignedAt?: string | null;
@@ -35,244 +36,633 @@ export function renderAgreementPdf(data: AgreementPdfData): Promise<Buffer> {
 
     const margin = 50;
     const pageWidth = doc.page.width - margin * 2;
+    const pageBottom = doc.page.height - 52;
     const primaryColor = "#111111";
-    const bodyColor = "#2b2b2b";
-    const mutedColor = "#666666";
-    const lineLight = "#dcdcdc";
+    const bodyColor = "#262626";
+    const mutedColor = "#595959";
+    const subtleColor = "#737373";
+    const lineLight = "#d4d4d8";
     const lineDark = "#111111";
+    const cardBg = "#fafafa";
+    const verifiedGreen = "#15803d";
 
-    const cleanText = (str?: string | null) => (str ? str.replaceAll("₹", "Rs. ").trim() : "");
+    const cleanText = (str?: string | null) =>
+      str ? str.replaceAll("₹", "Rs. ").replaceAll("\r\n", "\n").trim() : "";
 
-    // --- Header Section ---
-    doc.fillColor(primaryColor).fontSize(22).font("Helvetica-Bold").text("ChooseYourCreator", margin, 45, { characterSpacing: 1.5 });
-    doc.fontSize(8.5).font("Helvetica-Bold").fillColor(mutedColor).text("CREATOR COLLABORATION & INFLUENCER MARKETING AGREEMENT", margin, 72, { characterSpacing: 1.2 });
+    const isBlankValue = (val: string) =>
+      !val || val === "None" || val === "Not applicable";
 
-    // Header Right Box: Document Metadata
-    const metaX = margin + pageWidth - 210;
-    doc.fontSize(8).font("Helvetica").fillColor(mutedColor);
-    doc.text(`ISSUED: ${cleanText(data.startDate) || "Today"}`, metaX, 48, { align: "right", width: 210 });
-    doc.text(`CAMPAIGN EXPIRY: ${cleanText(data.endDate) || "Not specified"}`, metaX, 60, { align: "right", width: 210 });
-    doc.text("ESCROW: ZERO PLATFORM COMMISSION", metaX, 72, { align: "right", width: 210 });
-
-    // Decorative Header Lines
-    doc.strokeColor(lineDark).lineWidth(1.5).moveTo(margin, 88).lineTo(margin + pageWidth, 88).stroke();
-    doc.strokeColor(lineLight).lineWidth(0.5).moveTo(margin, 91).lineTo(margin + pageWidth, 91).stroke();
-
-    doc.y = 104;
-
-    // Helper: Section title banner
-    const addSectionHeader = (numberStr: string, titleStr: string) => {
-      // Ensure sufficient space before section header
-      if (doc.y > doc.page.height - 120) {
+    const ensureSpace = (neededHeight: number) => {
+      if (doc.y + neededHeight > pageBottom) {
         doc.addPage();
+        doc.x = margin;
+        doc.y = margin;
       }
-      doc.moveDown(0.6);
-      const curY = doc.y;
-      doc.fillColor(primaryColor).fontSize(10.5).font("Helvetica-Bold").text(`${numberStr}. ${titleStr.toUpperCase()}`, margin, curY, { characterSpacing: 0.8 });
-      doc.moveDown(0.3);
-      doc.strokeColor(lineLight).lineWidth(0.75).moveTo(margin, doc.y).lineTo(margin + pageWidth, doc.y).stroke();
-      doc.moveDown(0.6);
     };
 
-    // Helper: Field row (shows content if filled, otherwise an elegant blank line)
-    const addField = (label: string, value: string | null | undefined, optional = false, multiline = false) => {
+    const drawCheckIcon = (x: number, y: number, color: string) => {
+      doc.save();
+      doc.strokeColor(color).lineWidth(1.3);
+      doc.circle(x + 4.5, y + 4.5, 4.5).stroke();
+      doc
+        .moveTo(x + 2.3, y + 4.6)
+        .lineTo(x + 3.9, y + 6.2)
+        .lineTo(x + 6.8, y + 3.0)
+        .stroke();
+      doc.restore();
+    };
+
+    const drawPendingIcon = (x: number, y: number, color: string) => {
+      doc.save();
+      doc.strokeColor(color).lineWidth(1.1);
+      doc.circle(x + 4.5, y + 4.5, 4.0).stroke();
+      doc.restore();
+    };
+
+    // --- 0. Document Header (Two-Column Layout, Zero Overlap) ---
+    const headerTop = 40;
+    const headerGutter = 18;
+    const metaWidth = 195;
+    const titleWidth = pageWidth - metaWidth - headerGutter;
+    const metaX = margin + titleWidth + headerGutter;
+
+    const titleText = "ChooseYourCreator";
+    const subtitleText = "CREATOR COLLABORATION & INFLUENCER MARKETING AGREEMENT";
+
+    doc.font("Helvetica-Bold").fontSize(20);
+    const titleHeight = doc.heightOfString(titleText, {
+      width: titleWidth,
+      characterSpacing: 0.6,
+    });
+
+    doc.font("Helvetica-Bold").fontSize(8);
+    const subtitleHeight = doc.heightOfString(subtitleText, {
+      width: titleWidth,
+      characterSpacing: 0.5,
+      lineGap: 1.5,
+    });
+
+    const issueDateText = `Issue Date: ${cleanText(data.brandSignedAt) || cleanText(data.startDate) || "Recorded"}`;
+    const expiryDateText = `Campaign Expiry: ${cleanText(data.endDate) || "Not specified"}`;
+    const commissionText = "Platform Commission: 0% (Escrow)";
+
+    doc.font("Helvetica").fontSize(8);
+    const metaLine1H = doc.heightOfString(issueDateText, { width: metaWidth });
+    const metaLine2H = doc.heightOfString(expiryDateText, { width: metaWidth });
+    const metaLine3H = doc.heightOfString(commissionText, { width: metaWidth });
+    const metaGap = 3;
+    const metaTotalHeight = metaLine1H + metaLine2H + metaLine3H + metaGap * 2;
+
+    const leftTotalHeight = titleHeight + 4 + subtitleHeight;
+    const headerBottom = headerTop + Math.max(leftTotalHeight, metaTotalHeight) + 10;
+
+    // Render Left Column
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(20)
+      .text(titleText, margin, headerTop, {
+        width: titleWidth,
+        characterSpacing: 0.6,
+      });
+
+    doc
+      .fillColor(mutedColor)
+      .font("Helvetica-Bold")
+      .fontSize(8)
+      .text(subtitleText, margin, headerTop + titleHeight + 4, {
+        width: titleWidth,
+        characterSpacing: 0.5,
+        lineGap: 1.5,
+      });
+
+    // Render Right Column
+    let metaY = headerTop + 2;
+    doc.fillColor(mutedColor).font("Helvetica").fontSize(8);
+    doc.text(issueDateText, metaX, metaY, { width: metaWidth, align: "right" });
+    metaY += metaLine1H + metaGap;
+    doc.text(expiryDateText, metaX, metaY, { width: metaWidth, align: "right" });
+    metaY += metaLine2H + metaGap;
+    doc
+      .font("Helvetica-Bold")
+      .fillColor(primaryColor)
+      .text(commissionText, metaX, metaY, { width: metaWidth, align: "right" });
+
+    // Header Divider
+    doc
+      .strokeColor(lineDark)
+      .lineWidth(1.25)
+      .moveTo(margin, headerBottom)
+      .lineTo(margin + pageWidth, headerBottom)
+      .stroke();
+    doc
+      .strokeColor(lineLight)
+      .lineWidth(0.5)
+      .moveTo(margin, headerBottom + 3)
+      .lineTo(margin + pageWidth, headerBottom + 3)
+      .stroke();
+
+    doc.x = margin;
+    doc.y = headerBottom + 12;
+
+    // Helper: Section header (kept together with following content)
+    const addSectionHeader = (
+      numberStr: string,
+      titleStr: string,
+      minFollowingHeight = 40
+    ) => {
+      ensureSpace(26 + minFollowingHeight);
+      const curY = doc.y;
+      doc
+        .fillColor(primaryColor)
+        .font("Helvetica-Bold")
+        .fontSize(10)
+        .text(`${numberStr}. ${titleStr.toUpperCase()}`, margin, curY, {
+          width: pageWidth,
+          characterSpacing: 0.6,
+        });
+      const ruleY = doc.y + 2;
+      doc
+        .strokeColor(lineLight)
+        .lineWidth(0.75)
+        .moveTo(margin, ruleY)
+        .lineTo(margin + pageWidth, ruleY)
+        .stroke();
+      doc.x = margin;
+      doc.y = ruleY + 8;
+    };
+
+    // Helper: Field row with clean label/value hierarchy and natural wrapping
+    const addField = (
+      label: string,
+      value: string | null | undefined,
+      optional = false
+    ) => {
       const val = cleanText(value);
-      const isBlank = !val || val === "None" || val === "Not applicable";
+      const blank = isBlankValue(val);
 
-      if (doc.y > doc.page.height - 75) {
-        doc.addPage();
-      }
+      ensureSpace(30);
 
-      doc.fillColor(primaryColor).fontSize(9).font("Helvetica-Bold").text(label);
-      doc.moveDown(0.15);
+      doc
+        .fillColor(primaryColor)
+        .font("Helvetica-Bold")
+        .fontSize(8.5)
+        .text(label, margin, doc.y, { width: pageWidth });
 
-      if (!isBlank) {
-        doc.fillColor(bodyColor).fontSize(9).font("Helvetica");
-        doc.text(val, { align: "left", width: pageWidth, lineGap: 2 });
+      doc.y += 2;
+
+      if (!blank) {
+        doc
+          .fillColor(bodyColor)
+          .font("Helvetica")
+          .fontSize(9.5)
+          .text(val, margin, doc.y, {
+            width: pageWidth,
+            align: "left",
+            lineGap: 1.8,
+          });
       } else {
-        // Render a clean fillable blank line for optional fields that were not filled
-        doc.fillColor("#8e8e8e").fontSize(8.5).font("Helvetica");
-        if (optional) {
-          doc.text("_______________________________________________________________________________________");
-          doc.moveDown(0.15);
-          doc.fillColor("#a0a0a0").fontSize(7.5).font("Helvetica-Oblique").text("(Optional field left blank by mutual agreement)");
-        } else {
-          doc.text("_______________________________________________________________________________________");
-        }
+        const fallbackText = optional
+          ? "Not specified (optional — left blank by mutual agreement)"
+          : "Not specified";
+        doc
+          .fillColor(subtleColor)
+          .font("Helvetica-Oblique")
+          .fontSize(8.5)
+          .text(fallbackText, margin, doc.y, { width: pageWidth });
       }
-      doc.moveDown(0.5);
+
+      doc.x = margin;
+      doc.y += 8;
     };
 
     // --- Section 1: The Contracting Parties ---
-    addSectionHeader("1", "The Contracting Parties");
+    const colGutter = 16;
+    const partyColWidth = (pageWidth - colGutter) / 2;
+    const partyPadX = 12;
+    const partyPadY = 10;
+    const partyInnerWidth = partyColWidth - partyPadX * 2;
 
-    const colWidth = (pageWidth - 20) / 2;
-    const startPartiesY = doc.y;
-
-    // Brand Column (Left)
-    doc.fillColor(primaryColor).fontSize(9.5).font("Helvetica-Bold").text("THE BRAND / SPONSOR:", margin, startPartiesY);
-    doc.moveDown(0.2);
-    doc.fillColor(bodyColor).fontSize(9).font("Helvetica").text(`Company: ${cleanText(data.companyName) || "Brand Partner"}`);
+    const brandName = cleanText(data.companyName) || "Brand Partner";
     const brandInfo = cleanText(data.companyInfo);
-    if (brandInfo) {
-      doc.fillColor(mutedColor).fontSize(8).font("Helvetica").text(brandInfo, { width: colWidth, lineGap: 1.5 });
-    } else {
-      doc.fillColor("#8e8e8e").fontSize(8).font("Helvetica").text("Details: _________________________________________");
-    }
-    const brandColBottom = doc.y;
+    const creatorName = cleanText(data.creatorName) || "Creator Partner";
+    const platformName = cleanText(data.platform) || "Social Media";
 
-    // Creator Column (Right)
-    const rightColX = margin + colWidth + 20;
-    doc.fillColor(primaryColor).fontSize(9.5).font("Helvetica-Bold").text("THE CREATOR / TALENT:", rightColX, startPartiesY);
-    doc.moveDown(0.2);
-    doc.fillColor(bodyColor).fontSize(9).font("Helvetica").text(`Creator Name: ${cleanText(data.creatorName) || "Creator Partner"}`, rightColX);
-    doc.fillColor(mutedColor).fontSize(8).font("Helvetica").text(`Primary Platform: ${cleanText(data.platform) || "Social Media"}`, rightColX);
-    const creatorColBottom = doc.y;
+    doc.font("Helvetica-Bold").fontSize(7.5);
+    const partyHeaderH = doc.heightOfString("BRAND / SPONSOR", {
+      width: partyInnerWidth,
+    });
 
-    doc.y = Math.max(brandColBottom, creatorColBottom) + 8;
+    doc.font("Helvetica-Bold").fontSize(9.5);
+    const brandNameH = doc.heightOfString(brandName, { width: partyInnerWidth });
+    const creatorNameH = doc.heightOfString(creatorName, { width: partyInnerWidth });
+
+    doc.font("Helvetica").fontSize(8.5);
+    const brandInfoText = brandInfo || "No additional brand details provided.";
+    const brandInfoH = doc.heightOfString(brandInfoText, {
+      width: partyInnerWidth,
+      lineGap: 1.5,
+    });
+    const creatorPlatformText = `Primary Platform: ${platformName}`;
+    const creatorPlatformH = doc.heightOfString(creatorPlatformText, {
+      width: partyInnerWidth,
+      lineGap: 1.5,
+    });
+
+    const leftPartyContentH = partyHeaderH + 4 + brandNameH + 4 + brandInfoH;
+    const rightPartyContentH = partyHeaderH + 4 + creatorNameH + 4 + creatorPlatformH;
+    const partyBoxH = Math.max(leftPartyContentH, rightPartyContentH) + partyPadY * 2;
+
+    addSectionHeader("1", "The Contracting Parties", partyBoxH + 10);
+
+    const partiesY = doc.y;
+    const leftBoxX = margin;
+    const rightBoxX = margin + partyColWidth + colGutter;
+
+    // Draw equal-height party boxes
+    doc.save();
+    doc.fillColor(cardBg).rect(leftBoxX, partiesY, partyColWidth, partyBoxH).fill();
+    doc.fillColor(cardBg).rect(rightBoxX, partiesY, partyColWidth, partyBoxH).fill();
+    doc
+      .strokeColor(lineLight)
+      .lineWidth(0.75)
+      .rect(leftBoxX, partiesY, partyColWidth, partyBoxH)
+      .stroke();
+    doc
+      .strokeColor(lineLight)
+      .lineWidth(0.75)
+      .rect(rightBoxX, partiesY, partyColWidth, partyBoxH)
+      .stroke();
+    doc.restore();
+
+    // Left Party: Brand / Sponsor
+    let ly = partiesY + partyPadY;
+    doc
+      .fillColor(mutedColor)
+      .font("Helvetica-Bold")
+      .fontSize(7.5)
+      .text("BRAND / SPONSOR", leftBoxX + partyPadX, ly, {
+        width: partyInnerWidth,
+        characterSpacing: 0.4,
+      });
+    ly += partyHeaderH + 4;
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(9.5)
+      .text(brandName, leftBoxX + partyPadX, ly, { width: partyInnerWidth });
+    ly += brandNameH + 4;
+    doc
+      .fillColor(brandInfo ? bodyColor : subtleColor)
+      .font(brandInfo ? "Helvetica" : "Helvetica-Oblique")
+      .fontSize(8.5)
+      .text(brandInfoText, leftBoxX + partyPadX, ly, {
+        width: partyInnerWidth,
+        lineGap: 1.5,
+      });
+
+    // Right Party: Creator / Talent
+    let ry = partiesY + partyPadY;
+    doc
+      .fillColor(mutedColor)
+      .font("Helvetica-Bold")
+      .fontSize(7.5)
+      .text("CREATOR / TALENT", rightBoxX + partyPadX, ry, {
+        width: partyInnerWidth,
+        characterSpacing: 0.4,
+      });
+    ry += partyHeaderH + 4;
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(9.5)
+      .text(creatorName, rightBoxX + partyPadX, ry, { width: partyInnerWidth });
+    ry += creatorNameH + 4;
+    doc
+      .fillColor(bodyColor)
+      .font("Helvetica")
+      .fontSize(8.5)
+      .text(creatorPlatformText, rightBoxX + partyPadX, ry, {
+        width: partyInnerWidth,
+        lineGap: 1.5,
+      });
+
+    doc.x = margin;
+    doc.y = partiesY + partyBoxH + 14;
 
     // --- Section 2: Campaign Scope & Validity Timeline ---
     addSectionHeader("2", "Campaign Scope & Validity Timeline");
 
     addField("Campaign Title", data.campaignName);
     addField("Promoted Product / Service", data.productName);
-    addField("Product Specifications & Details (Optional)", data.productDetails, true, true);
+    addField("Product Specifications & Details (Optional)", data.productDetails, true);
 
-    // Timeline Row
-    doc.fillColor(primaryColor).fontSize(9).font("Helvetica-Bold").text("Campaign Validity & Expiry Timeline:");
-    doc.moveDown(0.2);
-    doc.fillColor(bodyColor).fontSize(8.5).font("Helvetica");
+    // Campaign Validity & Expiry Timeline
+    ensureSpace(44);
     const sDate = cleanText(data.startDate) || "Agreement Date";
     const eDate = cleanText(data.endDate) || "End Date";
-    doc.text(`Effective Start Date: ${sDate}    |    Campaign Valid End Date (Expiry): ${eDate}`);
-    doc.moveDown(0.15);
-    doc.fillColor(mutedColor).fontSize(7.5).font("Helvetica-Oblique").text("Note: Campaign and collaboration will automatically reach EXPIRED status once the valid end date passes.");
-    doc.moveDown(0.6);
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(8.5)
+      .text("Campaign Validity & Expiry Timeline", margin, doc.y, {
+        width: pageWidth,
+      });
+    doc.y += 3;
+    doc
+      .fillColor(bodyColor)
+      .font("Helvetica")
+      .fontSize(9.5)
+      .text(
+        `Effective Start Date: ${sDate}   |   Campaign Valid End Date (Expiry): ${eDate}`,
+        margin,
+        doc.y,
+        { width: pageWidth, lineGap: 2 }
+      );
+    doc.y += 3;
+    doc
+      .fillColor(mutedColor)
+      .font("Helvetica-Oblique")
+      .fontSize(8)
+      .text(
+        "Note: Campaign and collaboration will automatically reach EXPIRED status once the valid end date passes.",
+        margin,
+        doc.y,
+        { width: pageWidth, lineGap: 1.5 }
+      );
+    doc.x = margin;
+    doc.y += 12;
 
-    // --- Section 3: Deliverables & Content Requirements ---
+    // --- Section 3: Deliverables & Content Specifications ---
     addSectionHeader("3", "Deliverables & Content Specifications");
-    addField("Agreed Deliverables", data.deliverables, false, true);
-    addField("Content Guidelines & Requirements", data.contentRequirements, false, true);
+    addField("Agreed Deliverables", data.deliverables);
+    addField("Content Guidelines & Requirements", data.contentRequirements);
 
-    // --- Section 4: Compensation & Escrow Payment Structure ---
-    addSectionHeader("4", "Compensation & Escrow Terms");
+    // --- Section 4: Compensation & Escrow Terms ---
+    addSectionHeader("4", "Compensation & Escrow Terms", 60);
 
-    // Initial Payment Box
-    doc.fillColor(primaryColor).fontSize(9).font("Helvetica-Bold").text("1. Initial Payment (Secured in Escrow Holding):");
-    doc.moveDown(0.2);
-    doc.fillColor(bodyColor).fontSize(9).font("Helvetica");
-    doc.text(`Agreed Amount: ${cleanText(data.initialPayment)}`);
-    doc.moveDown(0.15);
-    doc.fillColor(mutedColor).fontSize(7.5).font("Helvetica-Oblique").text("Terms: Deposited by the brand into secure ChooseYourCreator escrow prior to work commencement. 0% platform fee deducted. Released to creator upon brand approval of final deliverable.");
-    doc.moveDown(0.6);
+    ensureSpace(58);
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(9)
+      .text("Initial Payment (Secured in Escrow Holding)", margin, doc.y, {
+        width: pageWidth,
+      });
+    doc.y += 4;
+    doc
+      .fillColor(bodyColor)
+      .font("Helvetica-Bold")
+      .fontSize(9.5)
+      .text(
+        `Agreed Amount: ${cleanText(data.initialPayment) || "To be specified"}`,
+        margin,
+        doc.y,
+        { width: pageWidth }
+      );
+    doc.y += 4;
+    doc
+      .fillColor(mutedColor)
+      .font("Helvetica-Oblique")
+      .fontSize(8)
+      .text(
+        "Terms: Deposited by the brand into secure ChooseYourCreator escrow prior to work commencement. 0% platform fee deducted. Released to creator upon brand approval of final deliverable.",
+        margin,
+        doc.y,
+        { width: pageWidth, lineGap: 1.8 }
+      );
+    doc.x = margin;
+    doc.y += 12;
 
-    // Performance Milestone Tiers
-    doc.fillColor(primaryColor).fontSize(9).font("Helvetica-Bold").text("2. View-Based Performance Milestone Bonuses (Direct Settlement):");
-    doc.moveDown(0.3);
+    // --- Section 5: Additional Terms, Usage Rights & Exclusivity (Optional) ---
+    addSectionHeader("5", "Additional Terms, Usage Rights & Exclusivity (Optional)");
+    addField("Special Conditions / Usage Rights", data.additionalConditions, true);
 
-    if (data.performanceTiers && data.performanceTiers.length > 0) {
-      // Table Header
-      const tableY = doc.y;
-      doc.fillColor("#f5f5f5").rect(margin, tableY, pageWidth, 18).fill();
-      doc.fillColor(primaryColor).fontSize(8).font("Helvetica-Bold");
-      doc.text("MILESTONE", margin + 10, tableY + 5, { width: 140 });
-      doc.text("VIEWS TARGET", margin + 160, tableY + 5, { width: 120 });
-      doc.text("BONUS AMOUNT (INR)", margin + 290, tableY + 5, { width: 140 });
-      doc.text("PAYMENT METHOD", margin + 440, tableY + 5, { width: 80 });
+    // --- Section 6: Digital Signatures & Execution ---
+    const sigGutter = 16;
+    const sigBoxWidth = (pageWidth - sigGutter) / 2;
+    const sigPadX = 12;
+    const sigPadY = 11;
+    const sigInnerWidth = sigBoxWidth - sigPadX * 2;
 
-      doc.y = tableY + 22;
+    const brandAuthName =
+      cleanText(data.brandSignatureName) ||
+      cleanText(data.companyName) ||
+      "Brand Sponsor";
+    const brandIssueDate =
+      cleanText(data.brandSignedAt) || cleanText(data.startDate) || "Recorded";
 
-      data.performanceTiers.forEach((tier, index) => {
-        const rowY = doc.y;
-        if (rowY > doc.page.height - 60) {
-          doc.addPage();
-        }
-        const label = tier.label || `Milestone ${index + 1}`;
-        const viewsStr = tier.views >= 1000000
-          ? `${(tier.views / 1000000).toFixed(1)}M views`
-          : tier.views >= 1000
-            ? `${(tier.views / 1000).toFixed(0)}K views`
-            : `${tier.views.toLocaleString("en-IN")} views`;
-        const amtStr = `Rs. ${tier.amount.toLocaleString("en-IN")}`;
+    const creatorSigned = Boolean(
+      cleanText(data.creatorSignatureName) && cleanText(data.creatorSignedAt)
+    );
+    const creatorSignerText = creatorSigned
+      ? `Signer: ${cleanText(data.creatorSignatureName)}`
+      : "Signer: Pending signature";
+    const creatorDateText = creatorSigned
+      ? `Signed Date: ${cleanText(data.creatorSignedAt)}`
+      : "Signed Date: Pending";
+    const creatorStatusText = creatorSigned
+      ? "Digitally Signed & Binding"
+      : "Awaiting Creator Digital Signature";
 
-        doc.fillColor(bodyColor).fontSize(8.5).font("Helvetica");
-        doc.text(label, margin + 10, rowY, { width: 140 });
-        doc.text(viewsStr, margin + 160, rowY, { width: 120 });
-        doc.font("Helvetica-Bold").text(amtStr, margin + 290, rowY, { width: 140 }).font("Helvetica");
-        doc.text("Direct Brand Settlement", margin + 440, rowY, { width: 80 });
+    const brandAuthLine = `Authorized by: ${brandAuthName}`;
+    const brandDateLine = `Issue Date: ${brandIssueDate}`;
+    const brandStatusText = "Digitally Issued via ChooseYourCreator";
 
-        doc.moveDown(0.4);
-        doc.strokeColor(lineLight).lineWidth(0.5).moveTo(margin, doc.y).lineTo(margin + pageWidth, doc.y).stroke();
-        doc.moveDown(0.4);
+    doc.font("Helvetica-Bold").fontSize(8);
+    const sigHeaderH = doc.heightOfString("ISSUED & AUTHORIZED BY BRAND", {
+      width: sigInnerWidth,
+    });
+
+    doc.font("Helvetica").fontSize(8.5);
+    const bLine1H = doc.heightOfString(brandAuthLine, {
+      width: sigInnerWidth,
+      lineGap: 1.5,
+    });
+    const bLine2H = doc.heightOfString(brandDateLine, {
+      width: sigInnerWidth,
+      lineGap: 1.5,
+    });
+    const cLine1H = doc.heightOfString(creatorSignerText, {
+      width: sigInnerWidth,
+      lineGap: 1.5,
+    });
+    const cLine2H = doc.heightOfString(creatorDateText, {
+      width: sigInnerWidth,
+      lineGap: 1.5,
+    });
+
+    doc.font("Helvetica-Bold").fontSize(8);
+    const bStatusH = doc.heightOfString(brandStatusText, {
+      width: sigInnerWidth - 14,
+    });
+    const cStatusH = doc.heightOfString(creatorStatusText, {
+      width: sigInnerWidth - 14,
+    });
+
+    const leftSigContentH = sigHeaderH + 6 + bLine1H + 4 + bLine2H + 10 + bStatusH;
+    const rightSigContentH = sigHeaderH + 6 + cLine1H + 4 + cLine2H + 10 + cStatusH;
+    const sigBoxHeight = Math.max(
+      86,
+      Math.max(leftSigContentH, rightSigContentH) + sigPadY * 2
+    );
+
+    // Keep Section 6 header, both signature boxes, and closing legal note together
+    addSectionHeader("6", "Digital Signatures & Execution", sigBoxHeight + 48);
+
+    const sigY = doc.y;
+    const leftSigX = margin;
+    const rightSigX = margin + sigBoxWidth + sigGutter;
+
+    // Draw equal-height signature boxes
+    doc.save();
+    doc.fillColor(cardBg).rect(leftSigX, sigY, sigBoxWidth, sigBoxHeight).fill();
+    doc.fillColor(cardBg).rect(rightSigX, sigY, sigBoxWidth, sigBoxHeight).fill();
+    doc
+      .strokeColor(lineLight)
+      .lineWidth(0.75)
+      .rect(leftSigX, sigY, sigBoxWidth, sigBoxHeight)
+      .stroke();
+    doc
+      .strokeColor(lineLight)
+      .lineWidth(0.75)
+      .rect(rightSigX, sigY, sigBoxWidth, sigBoxHeight)
+      .stroke();
+    doc.restore();
+
+    // Left Box: Brand Signature
+    let bsY = sigY + sigPadY;
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(8)
+      .text("ISSUED & AUTHORIZED BY BRAND", leftSigX + sigPadX, bsY, {
+        width: sigInnerWidth,
+        characterSpacing: 0.3,
+      });
+    bsY += sigHeaderH + 6;
+    doc
+      .fillColor(bodyColor)
+      .font("Helvetica")
+      .fontSize(8.5)
+      .text(brandAuthLine, leftSigX + sigPadX, bsY, {
+        width: sigInnerWidth,
+        lineGap: 1.5,
+      });
+    bsY += bLine1H + 4;
+    doc.text(brandDateLine, leftSigX + sigPadX, bsY, {
+      width: sigInnerWidth,
+      lineGap: 1.5,
+    });
+
+    const bStatusY = sigY + sigBoxHeight - sigPadY - bStatusH;
+    drawCheckIcon(leftSigX + sigPadX, bStatusY, verifiedGreen);
+    doc
+      .fillColor(verifiedGreen)
+      .font("Helvetica-Bold")
+      .fontSize(8)
+      .text(brandStatusText, leftSigX + sigPadX + 14, bStatusY, {
+        width: sigInnerWidth - 14,
       });
 
-      doc.fillColor(mutedColor).fontSize(7.5).font("Helvetica-Oblique");
-      doc.text("Performance bonuses are unlocked sequentially: initial payment must be released first, followed by each milestone bonus requested and settled one by one.", { width: pageWidth });
-      doc.moveDown(0.6);
+    // Right Box: Creator Signature
+    let csY = sigY + sigPadY;
+    doc
+      .fillColor(primaryColor)
+      .font("Helvetica-Bold")
+      .fontSize(8)
+      .text("ACCEPTED & SIGNED BY CREATOR", rightSigX + sigPadX, csY, {
+        width: sigInnerWidth,
+        characterSpacing: 0.3,
+      });
+    csY += sigHeaderH + 6;
+    doc
+      .fillColor(creatorSigned ? bodyColor : subtleColor)
+      .font(creatorSigned ? "Helvetica" : "Helvetica-Oblique")
+      .fontSize(8.5)
+      .text(creatorSignerText, rightSigX + sigPadX, csY, {
+        width: sigInnerWidth,
+        lineGap: 1.5,
+      });
+    csY += cLine1H + 4;
+    doc.text(creatorDateText, rightSigX + sigPadX, csY, {
+      width: sigInnerWidth,
+      lineGap: 1.5,
+    });
+
+    const cStatusY = sigY + sigBoxHeight - sigPadY - cStatusH;
+    if (creatorSigned) {
+      drawCheckIcon(rightSigX + sigPadX, cStatusY, verifiedGreen);
+      doc
+        .fillColor(verifiedGreen)
+        .font("Helvetica-Bold")
+        .fontSize(8)
+        .text(creatorStatusText, rightSigX + sigPadX + 14, cStatusY, {
+          width: sigInnerWidth - 14,
+        });
     } else {
-      // Optional field NOT filled: Show blank fillable lines instead of omitting
-      doc.fillColor("#8e8e8e").fontSize(8.5).font("Helvetica");
-      doc.text("Milestone Target Views: _________________________     Bonus Amount: _________________________");
-      doc.moveDown(0.2);
-      doc.fillColor("#a0a0a0").fontSize(7.5).font("Helvetica-Oblique").text("(Optional field left blank — no performance milestone bonuses configured for this campaign)");
-      doc.moveDown(0.6);
+      drawPendingIcon(rightSigX + sigPadX, cStatusY, mutedColor);
+      doc
+        .fillColor(mutedColor)
+        .font("Helvetica-Oblique")
+        .fontSize(8)
+        .text(creatorStatusText, rightSigX + sigPadX + 14, cStatusY, {
+          width: sigInnerWidth - 14,
+        });
     }
 
-    // Additional performance notes if any or blank line
-    if (data.performanceTerms && cleanText(data.performanceTerms) && cleanText(data.performanceTerms) !== "None") {
-      addField("Performance Verification Notes", data.performanceTerms, false, true);
+    doc.x = margin;
+    doc.y = sigY + sigBoxHeight + 14;
+
+    // Closing Escrow & Platform Note
+    doc
+      .strokeColor(lineLight)
+      .lineWidth(0.5)
+      .moveTo(margin, doc.y)
+      .lineTo(margin + pageWidth, doc.y)
+      .stroke();
+    doc.y += 8;
+    doc
+      .fontSize(7.5)
+      .fillColor(mutedColor)
+      .font("Helvetica")
+      .text(
+        "ChooseYourCreator operates as a zero-commission collaboration marketplace. Initial escrow payments are held securely and released upon deliverable approval with 0% platform commission.",
+        margin,
+        doc.y,
+        { align: "center", width: pageWidth, lineGap: 1.5 }
+      );
+
+    // Page Footer on Every Page
+    const range = doc.bufferedPageRange();
+    for (let i = range.start; i < range.start + range.count; i++) {
+      doc.switchToPage(i);
+      const prevBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      const footerY = doc.page.height - 32;
+      doc
+        .strokeColor(lineLight)
+        .lineWidth(0.5)
+        .moveTo(margin, footerY - 6)
+        .lineTo(margin + pageWidth, footerY - 6)
+        .stroke();
+      doc
+        .font("Helvetica")
+        .fontSize(7.5)
+        .fillColor(subtleColor)
+        .text(
+          "ChooseYourCreator — Creator Collaboration & Influencer Marketing Agreement",
+          margin,
+          footerY,
+          { width: pageWidth - 80, lineBreak: false }
+        );
+      doc.text(`Page ${i + 1} of ${range.count}`, margin + pageWidth - 80, footerY, {
+        width: 80,
+        align: "right",
+        lineBreak: false,
+      });
+      doc.page.margins.bottom = prevBottomMargin;
     }
-
-    // --- Section 5: Additional Terms & Conditions (Optional) ---
-    addSectionHeader("5", "Additional Terms, Usage Rights & Exclusivity (Optional)");
-    addField("Special Conditions / Usage Rights", data.additionalConditions, true, true);
-
-    // --- Section 6: Signatures & Digital Execution ---
-    addSectionHeader("6", "Digital Signatures & Execution");
-
-    if (doc.y > doc.page.height - 110) {
-      doc.addPage();
-    }
-
-    const sigY = doc.y + 4;
-    const sigBoxWidth = (pageWidth - 20) / 2;
-
-    // Brand Signature Box
-    doc.strokeColor(lineLight).lineWidth(0.75).rect(margin, sigY, sigBoxWidth, 75).stroke();
-    doc.fillColor(primaryColor).fontSize(8).font("Helvetica-Bold").text("ISSUED & AUTHORIZED BY BRAND", margin + 10, sigY + 8);
-    doc.fillColor(bodyColor).fontSize(8.5).font("Helvetica");
-    doc.text(`Authorized: ${cleanText(data.companyName) || "Brand Sponsor"}`, margin + 10, sigY + 22);
-    doc.text(`Issue Date: ${cleanText(data.brandSignedAt) || cleanText(data.startDate) || "Recorded"}`, margin + 10, sigY + 36);
-    doc.fillColor("#15803d").fontSize(8).font("Helvetica-Bold").text("✓ Digitally Issued via ChooseYourCreator", margin + 10, sigY + 54);
-
-    // Creator Signature Box
-    const cSigX = margin + sigBoxWidth + 20;
-    doc.strokeColor(lineLight).lineWidth(0.75).rect(cSigX, sigY, sigBoxWidth, 75).stroke();
-    doc.fillColor(primaryColor).fontSize(8).font("Helvetica-Bold").text("ACCEPTED & SIGNED BY CREATOR", cSigX + 10, sigY + 8);
-    doc.fillColor(bodyColor).fontSize(8.5).font("Helvetica");
-    if (data.creatorSignatureName && data.creatorSignedAt) {
-      doc.text(`Signer: ${cleanText(data.creatorSignatureName)}`, cSigX + 10, sigY + 22);
-      doc.text(`Signed Date: ${cleanText(data.creatorSignedAt)}`, cSigX + 10, sigY + 36);
-      doc.fillColor("#15803d").fontSize(8).font("Helvetica-Bold").text("✓ Digitally Signed & Binding", cSigX + 10, sigY + 54);
-    } else {
-      doc.fillColor("#8e8e8e").text("Signature: __________________________________", cSigX + 10, sigY + 24);
-      doc.text("Date: _______________________________________", cSigX + 10, sigY + 38);
-      doc.fillColor(mutedColor).fontSize(8).font("Helvetica-Oblique").text("○ Awaiting Creator Digital Signature", cSigX + 10, sigY + 54);
-    }
-
-    doc.y = sigY + 85;
-
-    // Footer note
-    doc.moveDown(0.8);
-    doc.strokeColor(lineLight).lineWidth(0.5).moveTo(margin, doc.y).lineTo(margin + pageWidth, doc.y).stroke();
-    doc.moveDown(0.4);
-    doc.fontSize(7.5).fillColor(mutedColor).font("Helvetica");
-    doc.text(
-      "ChooseYourCreator operates as a zero-commission collaboration marketplace. Initial escrow payments are held securely and released upon deliverable approval. View-based performance milestone bonuses are settled directly between brand and creator.",
-      margin,
-      doc.y,
-      { align: "center", width: pageWidth, lineGap: 1.5 }
-    );
 
     doc.end();
   });
