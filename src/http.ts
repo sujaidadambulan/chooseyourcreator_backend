@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import multer from "multer";
+import { Prisma } from "@prisma/client";
 import { ZodError } from "zod";
 import { DomainError } from "./domain.js";
 
@@ -46,6 +47,40 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
   if (err instanceof Error && err.message.startsWith("Failed to upload to Supabase Storage")) {
     console.error(`[Upload Service Error] ${err.message}`);
     res.status(502).json({ error: "File upload service temporarily unavailable. Please try again." });
+    return;
+  }
+
+  // Centralized Prisma error handling
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    if (err.code === "P2024") {
+      console.error("[db-error] Connection pool timeout (P2024):", err.message);
+      res.setHeader("Retry-After", "3");
+      res.status(503).json({
+        error: "Service is currently experiencing high load. Please retry in a few moments.",
+      });
+      return;
+    }
+    if (err.code === "P1008" || err.code === "P1017") {
+      console.error(`[db-error] Database operation timed out / closed (${err.code}):`, err.message);
+      res.status(503).json({
+        error: "Database operation timed out. Please try again.",
+      });
+      return;
+    }
+  }
+
+  if (err instanceof Prisma.PrismaClientInitializationError) {
+    console.error(`[db-error] Database initialization error (${err.errorCode ?? "UNKNOWN"}):`, err.message);
+    if (err.errorCode === "P1001") {
+      res.setHeader("Retry-After", "5");
+      res.status(503).json({
+        error: "Database service temporarily unreachable. Please try again shortly.",
+      });
+      return;
+    }
+    res.status(503).json({
+      error: "Database service temporarily unavailable. Please try again shortly.",
+    });
     return;
   }
 

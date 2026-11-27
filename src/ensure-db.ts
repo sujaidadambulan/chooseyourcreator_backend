@@ -6,6 +6,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import EmbeddedPostgres from "embedded-postgres";
 import { PrismaClient } from "@prisma/client";
+import { prisma } from "./db.js";
 import { apiRoot, config } from "./config.js";
 
 const dataDir = path.join(os.homedir(), ".drcollab", "pgdata");
@@ -41,17 +42,71 @@ function validateProductionDatabaseUrl(databaseUrl: string, envName: string): vo
   if (process.env.NODE_ENV !== "production") return;
   const portMatch = databaseUrl.match(/:(\d{4,5})\//);
   const port = portMatch?.[1] ?? "";
-  if (port === "6543" && !databaseUrl.includes("pgbouncer=true")) {
+
+  if (envName === "DATABASE_URL") {
+    if (port === "6543" && !databaseUrl.includes("pgbouncer=true")) {
+      console.warn(
+        `[db-config] ${envName} uses Supabase transaction pooler port 6543 but is missing ?pgbouncer=true. ` +
+          "Add ?pgbouncer=true to disable prepared statements.",
+      );
+    }
+    if (port === "5432" && !databaseUrl.includes("pgbouncer=true")) {
+      console.warn(
+        `[db-config] ${envName} is connecting to port 5432 in session mode. Under load or rolling deployments, ` +
+          "this can trigger EMAXCONNSESSION (max clients reached in session mode: 15). " +
+          "Switching to port 6543 with ?pgbouncer=true&connection_limit=5&pool_timeout=15 is recommended.",
+      );
+    }
+  }
+
+  if (envName === "DIRECT_DATABASE_URL" && port === "6543") {
     console.warn(
-      `${envName} uses transaction pooler port 6543 but is missing ?pgbouncer=true — Prisma often cannot connect. ` +
-        "Copy the full URI from Supabase (Connection pooling → Transaction) or use Session pooler :5432 for both env vars on Render.",
+      `[db-config] ${envName} is set to port 6543 (transaction pooler). ` +
+        "Prisma migrations require a session pooler (port 5432) or direct connection (db.*.supabase.co:5432).",
     );
   }
 }
 
-async function canReachDatabase(databaseUrl: string): Promise<{ ok: boolean; error?: string }> {
+function createProbeDatabaseUrl(rawUrl: string): string {
+  try {
+    const isPostgresProtocol = /^postgres(?:ql)?:\/\//i.test(rawUrl);
+    if (!isPostgresProtocol) return rawUrl;
+    const protocolMatch = rawUrl.match(/^postgres(?:ql)?:\/\//i);
+    const originalProtocol = protocolMatch ? protocolMatch[0] : "postgresql://";
+    const parsed = new URL(rawUrl.replace(/^postgres(?:ql)?:\/\//i, "http://"));
+    parsed.searchParams.set("connection_limit", "1");
+    if (!parsed.searchParams.has("pool_timeout")) {
+      parsed.searchParams.set("pool_timeout", "5");
+    }
+    return parsed.toString().replace(/^http:\/\//i, originalProtocol);
+  } catch {
+    return rawUrl;
+  }
+}
+
+export async function canReachDatabase(databaseUrl: string): Promise<{ ok: boolean; error?: string }> {
   const probeMs = process.env.NODE_ENV === "production" ? 20_000 : 4_000;
-  const client = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  const runtimeUrl = process.env.DATABASE_URL ?? config.databaseUrl;
+
+  // If probing the primary runtime database, reuse the shared singleton to avoid creating an extra connection pool
+  if (databaseUrl === runtimeUrl) {
+    try {
+      await Promise.race([
+        prisma.$queryRaw`SELECT 1`,
+        delay(probeMs).then(() => {
+          throw new Error("database probe timeout");
+        }),
+      ]);
+      return { ok: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: message };
+    }
+  }
+
+  // For different URLs (e.g. DIRECT_DATABASE_URL), use a temporary single-connection client (guaranteed connection_limit=1)
+  const targetUrl = createProbeDatabaseUrl(databaseUrl);
+  const client = new PrismaClient({ datasources: { db: { url: targetUrl } } });
   try {
     await Promise.race([
       client.$queryRaw`SELECT 1`,
@@ -259,26 +314,37 @@ export function applyProductionMigrations(): void {
 export async function verifyDatabaseConnection(databaseUrl = process.env.DATABASE_URL ?? config.databaseUrl): Promise<void> {
   validateProductionDatabaseUrl(databaseUrl, "DATABASE_URL");
   const directUrl = process.env.DIRECT_DATABASE_URL?.trim();
-  if (directUrl) validateProductionDatabaseUrl(directUrl, "DIRECT_DATABASE_URL");
-
-  const probe = await canReachDatabase(databaseUrl);
-  if (probe.ok) return;
-
-  const target = describeDatabaseUrl(databaseUrl);
-  let message =
-    `Cannot connect to PostgreSQL via DATABASE_URL (${target}). ${probe.error ?? "unknown error"}.`;
-
-  if (directUrl && directUrl !== databaseUrl) {
-    const directProbe = await canReachDatabase(directUrl);
-    if (directProbe.ok) {
-      message +=
-        " Migrations work via DIRECT_DATABASE_URL, but runtime DATABASE_URL failed. " +
-        "On Render Web Services, set DATABASE_URL to the same Supabase **Session** pooler URI as DIRECT_DATABASE_URL (port 5432 on *.pooler.supabase.com). " +
-        "If you use transaction pooler (6543), the URI must include ?pgbouncer=true.";
-    }
+  if (directUrl) {
+    validateProductionDatabaseUrl(directUrl, "DIRECT_DATABASE_URL");
   }
 
-  throw new Error(message);
+  // 1. Verify runtime database connectivity
+  const runtimeProbe = await canReachDatabase(databaseUrl);
+  if (!runtimeProbe.ok) {
+    const target = describeDatabaseUrl(databaseUrl);
+    let message = `Cannot connect to PostgreSQL via DATABASE_URL (${target}): ${runtimeProbe.error ?? "unknown error"}.`;
+    if (directUrl && directUrl !== databaseUrl) {
+      const directProbe = await canReachDatabase(directUrl);
+      if (directProbe.ok) {
+        message +=
+          " Note: DIRECT_DATABASE_URL succeeded, but runtime DATABASE_URL failed. " +
+          "Verify that DATABASE_URL uses the Supabase Transaction pooler (port 6543) with ?pgbouncer=true.";
+      }
+    }
+    throw new Error(message);
+  }
+
+  // 2. In production, verify migration database connectivity if distinct
+  if (process.env.NODE_ENV === "production" && directUrl && directUrl !== databaseUrl) {
+    const migrationProbe = await canReachDatabase(directUrl);
+    if (!migrationProbe.ok) {
+      const target = describeDatabaseUrl(directUrl);
+      throw new Error(
+        `Cannot connect to PostgreSQL via DIRECT_DATABASE_URL (${target}): ${migrationProbe.error ?? "unknown error"}. ` +
+          "Prisma migrations will not be able to execute.",
+      );
+    }
+  }
 }
 
 /**
