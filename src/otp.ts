@@ -18,6 +18,11 @@ export async function sendPhoneOtp(rawPhone: string): Promise<{ devCode?: string
     },
   });
 
+  if (process.env.NODE_ENV === "test") {
+    // Automated tests always use deterministic devCode without calling external SMS APIs.
+    return { devCode: code };
+  }
+
   if (config.msg91AuthKey) {
     const response = await fetch("https://control.msg91.com/api/v5/otp", {
       method: "POST",

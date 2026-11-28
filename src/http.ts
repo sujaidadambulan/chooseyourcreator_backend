@@ -3,6 +3,7 @@ import multer from "multer";
 import { Prisma } from "@prisma/client";
 import { ZodError } from "zod";
 import { DomainError } from "./domain.js";
+import { beginHandlerWork } from "./test-work-tracker.js";
 
 export class HttpError extends Error {
   constructor(
@@ -18,7 +19,24 @@ export function asyncHandler(
   fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>,
 ) {
   return (req: Request, res: Response, next: NextFunction) => {
-    fn(req, res, next).catch(next);
+    if (process.env.NODE_ENV !== "test") {
+      try {
+        Promise.resolve(fn(req, res, next)).catch(next);
+      } catch (error) {
+        next(error);
+      }
+      return;
+    }
+
+    const endWork = beginHandlerWork();
+    try {
+      Promise.resolve(fn(req, res, next))
+        .catch(next)
+        .finally(endWork);
+    } catch (error) {
+      endWork();
+      next(error);
+    }
   };
 }
 

@@ -3,6 +3,8 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { hashPassword } from "./auth.js";
 import { prisma } from "./db.js";
+import { cleanupTestDatabase } from "./test-helpers.js";
+import { drainPendingApplicationWork } from "./test-work-tracker.js";
 
 const app = createApp();
 
@@ -11,29 +13,18 @@ let registerPhoneSeq = 9876600000;
 beforeEach(async () => {
   registerPhoneSeq = 9876600000;
   adminPhoneSeq = 9000000001;
-  await prisma.message.deleteMany();
-  await prisma.conversation.deleteMany();
-  await prisma.submission.deleteMany();
-  await prisma.payment.deleteMany();
-  await prisma.agreement.deleteMany();
-  await prisma.collaboration.deleteMany();
-  await prisma.application.deleteMany();
-  await prisma.invitation.deleteMany();
-  await prisma.campaign.deleteMany();
-  await prisma.phoneOtp.deleteMany();
-  await prisma.passwordReset.deleteMany();
-  await prisma.emailOtp.deleteMany();
-  await prisma.notification.deleteMany();
-  await prisma.performancePaymentRequest.deleteMany();
-  await prisma.creatorReview.deleteMany();
-  await prisma.session.deleteMany();
-  await prisma.creatorProfile.deleteMany();
-  await prisma.brandProfile.deleteMany();
-  await prisma.socialAccount.deleteMany();
-  await prisma.user.deleteMany();
+  // Phase 2B: single atomic TRUNCATE replaces 20 sequential deleteMany calls.
+  // All 20 application tables are schema-qualified; _prisma_migrations is excluded.
+  await cleanupTestDatabase();
 });
 
 afterAll(async () => {
+  try {
+    await drainPendingApplicationWork(5000);
+  } catch (error) {
+    console.error("[security.test] Drain failed in afterAll; skipping prisma.$disconnect():", error);
+    throw error;
+  }
   await prisma.$disconnect();
 });
 

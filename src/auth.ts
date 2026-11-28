@@ -1,10 +1,12 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import type { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import type { NextFunction, Request, Response } from "express";
 import { config } from "./config.js";
 import { prisma } from "./db.js";
 import { HttpError } from "./http.js";
+import { beginHandlerWork } from "./test-work-tracker.js";
 
 export type AuthUser = Prisma.UserGetPayload<{
   include: { brandProfile: true; creatorProfile: true };
@@ -88,17 +90,30 @@ export async function loadUser(req: Request): Promise<AuthUser | null> {
     token = req.headers.authorization.replace(/^Bearer\s+/i, "").trim();
   }
   if (!token) return null;
+  const lookupStart = performance.now();
   const session = await prisma.session.findUnique({
     where: { tokenHash: sha256(token) },
     include: { user: { include: userInclude } },
   });
+  (req as any)._perfAuthLookupMs = Math.round(performance.now() - lookupStart);
   if (!session || session.expiresAt.getTime() < Date.now()) return null;
   return session.user;
 }
 
 export async function requireUser(req: Request, _res: Response, next: NextFunction) {
+  const isTest = process.env.NODE_ENV === "test";
+  const endWork = isTest ? beginHandlerWork() : null;
+  const authStart = performance.now();
   try {
     const user = await loadUser(req);
+    const totalAuthMs = Math.round(performance.now() - authStart);
+    (req as any)._perfAuthMs = totalAuthMs;
+    if (isTest) {
+      const lookupMs = (req as any)._perfAuthLookupMs ?? 0;
+      console.log(
+        `[auth-test-diagnostic] session_and_user_lookup=${lookupMs}ms user_profile_separate=0ms(included) total_auth=${totalAuthMs}ms`,
+      );
+    }
     if (!user) throw new HttpError(401, "Sign in required");
     if ((user as { isBlocked?: boolean }).isBlocked) {
       throw new HttpError(403, "Your account has been suspended by an administrator.");
@@ -106,7 +121,17 @@ export async function requireUser(req: Request, _res: Response, next: NextFuncti
     req.user = user;
     next();
   } catch (error) {
+    const totalAuthMs = Math.round(performance.now() - authStart);
+    (req as any)._perfAuthMs = totalAuthMs;
+    if (isTest) {
+      const lookupMs = (req as any)._perfAuthLookupMs ?? 0;
+      console.log(
+        `[auth-test-diagnostic] session_and_user_lookup=${lookupMs}ms user_profile_separate=0ms(included) total_auth=${totalAuthMs}ms status=error`,
+      );
+    }
     next(error);
+  } finally {
+    endWork?.();
   }
 }
 
