@@ -1,34 +1,74 @@
 import request from "supertest";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { config } from "./config.js";
 import { prisma } from "./db.js";
 import {
+  deleteUpload,
   detectFileSignature,
   readUpload,
   resetSupabaseStorageClient,
   sanitizeKey,
+  setAllowLiveStorageInTest,
   writeUpload,
 } from "./files.js";
+import { cleanupTestDatabase } from "./test-helpers.js";
+import { drainPendingApplicationWork } from "./test-work-tracker.js";
 
 const app = createApp();
 
 let phoneSeq = 9888800000;
 
+// Track generated test upload keys so only test-created artifacts are cleaned
+const testUploadedKeys = new Set<string>();
+
+function trackTestUpload(key: string): string {
+  if (key && typeof key === "string") {
+    testUploadedKeys.add(key);
+  }
+  return key;
+}
+
+async function cleanupTrackedTestUploads(): Promise<void> {
+  for (const key of testUploadedKeys) {
+    try {
+      await deleteUpload(key);
+    } catch {
+      // Ignore if file was already removed
+    }
+  }
+  testUploadedKeys.clear();
+}
+
 beforeEach(async () => {
-  await prisma.message.deleteMany();
-  await prisma.conversation.deleteMany();
-  await prisma.submission.deleteMany();
-  await prisma.agreement.deleteMany();
-  await prisma.collaboration.deleteMany();
-  await prisma.application.deleteMany();
-  await prisma.campaign.deleteMany();
-  await prisma.creatorProfile.deleteMany();
-  await prisma.brandProfile.deleteMany();
-  await prisma.user.deleteMany();
+  phoneSeq = 9888800000;
+  // Phase 2B: single atomic TRUNCATE replaces sequential deleteMany calls.
+  // All 20 application tables are schema-qualified; _prisma_migrations is excluded.
+  await cleanupTestDatabase();
+  // Phase 2B Fix 2: Normal automated tests strictly disable live Supabase Storage.
+  // This guarantees writeUpload / readUpload / deleteUpload use the deterministic
+  // local filesystem fallback and never send remote HTTPS requests to Supabase.
+  setAllowLiveStorageInTest(false);
+  resetSupabaseStorageClient();
+});
+
+afterEach(async () => {
+  // Phase 2B Fix 3: Ensure each test's created upload artifacts are cleaned up safely,
+  // executing even if test assertions failed.
+  await cleanupTrackedTestUploads();
 });
 
 afterAll(async () => {
+  // Drain tracked work before cleaning up remaining artifacts or disconnecting Prisma
+  try {
+    await drainPendingApplicationWork(5000);
+  } catch (error) {
+    console.error("[storage.test] Drain failed in afterAll; skipping prisma.$disconnect():", error);
+    throw error;
+  }
+  await cleanupTrackedTestUploads();
+  setAllowLiveStorageInTest(false);
+  resetSupabaseStorageClient();
   await prisma.$disconnect();
 });
 
@@ -98,8 +138,13 @@ async function registerTestUser(email: string, role: "BRAND" | "CREATOR") {
     password: "Password123!",
     role,
   });
+  // Phase 2B Task 3: assert registration success and required fields before
+  // proceeding.  A missing user object or id causes a clear test failure here
+  // rather than a confusing 401 / undefined-property error later in the test.
   expect(response.status).toBe(201);
-  return { agent, user: response.body.user };
+  expect(response.body.user, "registration response must include a user object").toBeDefined();
+  expect(response.body.user.id, "registered user must have an id").toBeTruthy();
+  return { agent, user: response.body.user as { id: string; email: string; role: string } };
 }
 
 describe("Supabase Storage & Security Layer", () => {
@@ -162,7 +207,7 @@ describe("Supabase Storage & Security Layer", () => {
 
   describe("Local / Storage Fallback read and write operations", () => {
     it("writes and reads an upload safely preserving buffer integrity", async () => {
-      const key = `profiles/test-user-${Date.now()}/avatar.png`;
+      const key = trackTestUpload(`profiles/test-user-${Date.now()}/avatar.png`);
       const savedKey = await writeUpload(key, validPngBuffer, "image/png");
       expect(savedKey).toBe(key);
 
@@ -203,6 +248,11 @@ describe("Supabase Storage & Security Layer", () => {
         .post("/api/creator/avatar")
         .attach("file", spoofedHtmlBuffer, { filename: "avatar.png", contentType: "image/png" });
 
+      // Track immediately before any assertions execute:
+      if (res.body?.profile?.profileImage) {
+        trackTestUpload(res.body.profile.profileImage);
+      }
+
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/valid JPG, PNG, or WebP/i);
     });
@@ -214,6 +264,11 @@ describe("Supabase Storage & Security Layer", () => {
       const res = await agent
         .post("/api/creator/avatar")
         .attach("file", validPngBuffer, { filename: "avatar.png", contentType: "image/png" });
+
+      // Track immediately before any assertions execute:
+      if (res.body?.profile?.profileImage) {
+        trackTestUpload(res.body.profile.profileImage);
+      }
 
       expect(res.status).toBe(200);
       expect(res.body.profile.profileImage).toMatch(/^profiles\/[a-zA-Z0-9_\-]+\/avatar\.png$/);
@@ -234,6 +289,11 @@ describe("Supabase Storage & Security Layer", () => {
       const res = await agent
         .post("/api/creator/avatar")
         .attach("file", oversizedBuffer, { filename: "oversized.png", contentType: "image/png" });
+
+      // Track immediately before any assertions execute:
+      if (res.body?.profile?.profileImage) {
+        trackTestUpload(res.body.profile.profileImage);
+      }
 
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/File too large/i);
@@ -274,8 +334,12 @@ describe("Supabase Storage & Security Layer", () => {
         contentRequirements: "Requirements",
       });
 
-      const agreementId = agreementRes.body.agreement.id;
-      const pdfKey = agreementRes.body.agreement.pdfKey;
+      const agreementId = agreementRes.body?.agreement?.id;
+      const pdfKey = agreementRes.body?.agreement?.pdfKey;
+      // Track immediately before assertions:
+      if (pdfKey) {
+        trackTestUpload(pdfKey);
+      }
       expect(pdfKey).toBeDefined();
 
       // Creator A can read the PDF

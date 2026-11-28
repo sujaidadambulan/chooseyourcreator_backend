@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { config } from "../config.js";
 import { requireRole, requireUser } from "../auth.js";
@@ -55,6 +56,7 @@ paymentRouter.use(requireUser);
 paymentRouter.get(
   "/",
   asyncHandler(async (req, res) => {
+    const t0 = performance.now();
     const brandId = req.user?.brandProfile?.id;
     const creatorId = req.user?.creatorProfile?.id;
     const payments = await prisma.payment.findMany({
@@ -72,45 +74,113 @@ paymentRouter.get(
       },
       orderBy: { createdAt: "desc" },
     });
+    const tPrimary = performance.now();
+
+    if (payments.length === 0) {
+      (req as any)._perfBreakdown = `primary=${Math.round(tPrimary - t0)}ms enrich=0ms (0 items)`;
+      res.json({ payments: [] });
+      return;
+    }
 
     const creatorIds = [...new Set(payments.map((item) => item.creatorId))];
-    const creators = await prisma.creatorProfile.findMany({
-      where: { id: { in: creatorIds } },
-      select: { id: true, name: true, profileImage: true },
-    });
 
-    const pairs = payments.map((p) => ({ campaignId: p.campaignId, creatorId: p.creatorId }));
-    const agreements = pairs.length > 0
-      ? await prisma.agreement.findMany({
-          where: { OR: pairs },
-          select: { id: true, campaignId: true, creatorId: true, status: true, brandSignedAt: true, creatorSignedAt: true, performanceTiers: true, agreementData: true },
+    // Deduplicate unique campaignId + creatorId pairs using null-byte composite key
+    const seenPairs = new Set<string>();
+    const uniquePairs: Array<{ campaignId: string; creatorId: string }> = [];
+    for (const p of payments) {
+      const key = `${p.campaignId}\0${p.creatorId}`;
+      if (!seenPairs.has(key)) {
+        seenPairs.add(key);
+        uniquePairs.push({ campaignId: p.campaignId, creatorId: p.creatorId });
+      }
+    }
+
+    // Bounded enrichment: at most 2 concurrent queries per batch
+    const tEnrichStart = performance.now();
+
+    // Wave 1: creators and agreements
+    const [creators, agreements] = await Promise.all([
+      creatorIds.length > 0
+        ? prisma.creatorProfile.findMany({
+          where: { id: { in: creatorIds } },
+          select: { id: true, name: true, profileImage: true },
         })
-      : [];
-
-    const collaborations = pairs.length > 0
-      ? await prisma.collaboration.findMany({
-          where: { OR: pairs },
-          select: { id: true, campaignId: true, creatorId: true, status: true, review: { select: { id: true } } },
+        : Promise.resolve([]),
+      uniquePairs.length > 0
+        ? prisma.agreement.findMany({
+          where: { OR: uniquePairs },
+          select: {
+            id: true,
+            campaignId: true,
+            creatorId: true,
+            status: true,
+            brandSignedAt: true,
+            creatorSignedAt: true,
+            performanceTiers: true,
+            agreementData: true,
+          },
         })
-      : [];
+        : Promise.resolve([]),
+    ]);
 
-    const approvedSubmissions = pairs.length > 0
-      ? await prisma.submission.findMany({
-          where: { status: "APPROVED", OR: pairs },
+    // Wave 2: collaborations and approved submissions
+    const [collaborations, approvedSubmissions] = await Promise.all([
+      uniquePairs.length > 0
+        ? prisma.collaboration.findMany({
+          where: { OR: uniquePairs },
+          select: {
+            id: true,
+            campaignId: true,
+            creatorId: true,
+            status: true,
+            review: { select: { id: true } },
+          },
+        })
+        : Promise.resolve([]),
+      uniquePairs.length > 0
+        ? prisma.submission.findMany({
+          where: { status: "APPROVED", OR: uniquePairs },
           select: { id: true, campaignId: true, creatorId: true },
         })
-      : [];
+        : Promise.resolve([]),
+    ]);
+    const tEnrichEnd = performance.now();
+
+    // Index enrichment collections into Maps for O(1) lookup
+    // Preserving first-match behavior via map.has() check
+    const creatorMap = new Map<string, (typeof creators)[number]>();
+    for (const c of creators) {
+      if (!creatorMap.has(c.id)) {
+        creatorMap.set(c.id, c);
+      }
+    }
+
+    const agreementMap = new Map<string, (typeof agreements)[number]>();
+    for (const a of agreements) {
+      const key = `${a.campaignId}\0${a.creatorId}`;
+      if (!agreementMap.has(key)) {
+        agreementMap.set(key, a);
+      }
+    }
+
+    const collaborationMap = new Map<string, (typeof collaborations)[number]>();
+    for (const c of collaborations) {
+      const key = `${c.campaignId}\0${c.creatorId}`;
+      if (!collaborationMap.has(key)) {
+        collaborationMap.set(key, c);
+      }
+    }
+
+    const approvedSubmissionSet = new Set<string>();
+    for (const s of approvedSubmissions) {
+      approvedSubmissionSet.add(`${s.campaignId}\0${s.creatorId}`);
+    }
 
     const enrichedPayments = payments.map((payment) => {
-      const agreement = agreements.find(
-        (a) => a.campaignId === payment.campaignId && a.creatorId === payment.creatorId,
-      );
-      const collaboration = collaborations.find(
-        (c) => c.campaignId === payment.campaignId && c.creatorId === payment.creatorId,
-      );
-      const isApproved = approvedSubmissions.some(
-        (s) => s.campaignId === payment.campaignId && s.creatorId === payment.creatorId,
-      );
+      const pairKey = `${payment.campaignId}\0${payment.creatorId}`;
+      const agreement = agreementMap.get(pairKey);
+      const collaboration = collaborationMap.get(pairKey);
+      const isApproved = approvedSubmissionSet.has(pairKey);
 
       let canRequestRelease = false;
       let releaseIneligibilityReason: string | null = null;
@@ -137,7 +207,7 @@ paymentRouter.get(
 
       return {
         ...payment,
-        creatorName: creators.find((item) => item.id === payment.creatorId)?.name ?? "",
+        creatorName: creatorMap.get(payment.creatorId)?.name ?? "",
         collaborationId: collaboration?.id ?? null,
         hasReviewed: Boolean(collaboration?.review),
         agreementId: agreement?.id ?? null,
@@ -150,6 +220,7 @@ paymentRouter.get(
       };
     });
 
+    (req as any)._perfBreakdown = `primary=${Math.round(tPrimary - t0)}ms enrich=${Math.round(tEnrichEnd - tEnrichStart)}ms (${payments.length} items)`;
     res.json({ payments: enrichedPayments });
   }),
 );

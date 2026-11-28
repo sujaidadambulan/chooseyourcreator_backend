@@ -669,12 +669,74 @@ export function renderAgreementPdf(data: AgreementPdfData): Promise<Buffer> {
 }
 
 let cachedStorageClient: SupabaseClient | null = null;
+let allowLiveStorageInTest = false;
 
+/** Reset the cached Supabase Storage client. */
 export function resetSupabaseStorageClient(): void {
   cachedStorageClient = null;
 }
 
+/**
+ * Explicit opt-in for intentional live-storage integration tests.
+ * Normal automated tests NEVER enable this.
+ */
+export function setAllowLiveStorageInTest(enabled: boolean): void {
+  allowLiveStorageInTest = enabled;
+  cachedStorageClient = null;
+}
+
+export const APPROVED_STAGING_STORAGE_HOST = "mgabrcunayvbrbekuaxg.supabase.co";
+
+/**
+ * Check whether live Supabase Storage is permitted in the current runtime context.
+ * In normal automated tests (NODE_ENV === "test"), live Supabase Storage is strictly
+ * disabled by default to prevent outbound HTTPS requests.
+ * An intentional test requires explicit programmatic opt-in AND an environment flag,
+ * and structurally validates that the target URL uses HTTPS and matches ONLY the exact
+ * approved staging host: "mgabrcunayvbrbekuaxg.supabase.co".
+ */
+export function isLiveStorageAllowed(): boolean {
+  if (process.env.NODE_ENV !== "test") {
+    // Normal production/development runtime
+    return true;
+  }
+  // Automated test mode: strictly disabled by default
+  const hasOptIn = allowLiveStorageInTest && process.env.ALLOW_LIVE_STORAGE_TEST === "true";
+  if (!hasOptIn) {
+    return false;
+  }
+
+  // Structural URL validation: strictly require HTTPS and the exact approved staging hostname
+  try {
+    const rawUrl = config.supabaseUrl?.trim() ?? "";
+    if (!rawUrl) {
+      return false;
+    }
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") {
+      console.error("[Storage] Live storage test URL must use https: protocol");
+      return false;
+    }
+    // Reject any hostname other than the exact approved staging project host
+    if (parsed.hostname.toLowerCase() !== APPROVED_STAGING_STORAGE_HOST) {
+      console.error(
+        `[Storage] Live storage test attempted against unapproved host '${parsed.hostname}'. ` +
+        `Only '${APPROVED_STAGING_STORAGE_HOST}' is permitted.`
+      );
+      return false;
+    }
+    return true;
+  } catch {
+    console.error("[Storage] Malformed Supabase URL provided for live storage test.");
+    return false;
+  }
+}
+
 export function getSupabaseStorageClient(): SupabaseClient | null {
+  // In normal automated tests, never initialize or return a live Supabase client
+  if (!isLiveStorageAllowed()) {
+    return null;
+  }
   if (cachedStorageClient) return cachedStorageClient;
   if (!config.supabaseUrl || !config.supabaseServiceRoleKey) return null;
   cachedStorageClient = createClient(config.supabaseUrl, config.supabaseServiceRoleKey, {

@@ -70,23 +70,41 @@ authRouter.post(
     const email = body.email.toLowerCase().trim();
     const normalizedPhone = normalizeIndianPhone(body.phone) ?? body.phone.trim();
 
-    const existingEmail = await prisma.user.findUnique({ where: { email } });
+    const isTest = process.env.NODE_ENV === "test";
+    const uniquenessStart = Date.now();
+    const [existingEmail, existingPhone] = await Promise.all([
+      prisma.user.findUnique({ where: { email } }),
+      prisma.user.findUnique({ where: { phone: normalizedPhone } }),
+    ]);
+    const uniquenessMs = Date.now() - uniquenessStart;
     if (existingEmail) throw new HttpError(409, "An account with this email already exists");
-
-    const existingPhone = await prisma.user.findUnique({ where: { phone: normalizedPhone } });
     if (existingPhone) throw new HttpError(409, "An account with this phone number already exists");
 
+    const bcryptStart = Date.now();
+    const passwordHash = await hashPassword(body.password);
+    const bcryptMs = Date.now() - bcryptStart;
+
+    const createStart = Date.now();
     const user = await prisma.user.create({
       data: {
         email,
         phone: normalizedPhone,
-        passwordHash: await hashPassword(body.password),
+        passwordHash,
         authProvider: "EMAIL",
         role: body.role,
       },
       include: { brandProfile: true, creatorProfile: true },
     });
+    const createMs = Date.now() - createStart;
+
+    const sessionStart = Date.now();
     const token = await createSession(user.id, res);
+    const sessionMs = Date.now() - sessionStart;
+    if (isTest) {
+      console.log(
+        `[auth-test-diagnostic] register uniqueness_parallel=${uniquenessMs}ms bcrypt=${bcryptMs}ms user_create=${createMs}ms session_create=${sessionMs}ms`,
+      );
+    }
     res.status(201).json({ user: publicUser(user), token });
   }),
 );
@@ -237,11 +255,13 @@ authRouter.post(
       await prisma.phoneOtp.update({ where: { id: otp.id }, data: { attempts: { increment: 1 } } });
       throw new HttpError(400, "That code is incorrect");
     }
-    await prisma.phoneOtp.delete({ where: { id: otp.id } });
-    let user = await prisma.user.findUnique({
-      where: { phone },
-      include: { brandProfile: true, creatorProfile: true },
-    });
+    let [, user] = await Promise.all([
+      prisma.phoneOtp.delete({ where: { id: otp.id } }),
+      prisma.user.findUnique({
+        where: { phone },
+        include: { brandProfile: true, creatorProfile: true },
+      }),
+    ]);
     if (!user) {
       user = await prisma.user.create({
         data: { phone, authProvider: "PHONE", role: body.role },
